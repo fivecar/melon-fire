@@ -3,7 +3,10 @@
 #
 # Run it from the Actions tab ("Run workflow") and pick the version bump. It
 # does what `npm run release` does locally: bumps package.json, commits
-# "Release x.y.z", tags x.y.z, pushes, and publishes.
+# "Release x.y.z", tags x.y.z, publishes, then pushes. Releases only run from
+# main (.release-it.json). The push uses GITHUB_TOKEN, so main must stay
+# pushable by Actions. If the push ever fails after publishing, tag and push
+# the published version's commit by hand.
 name: Release
 on:
   workflow_dispatch:
@@ -38,7 +41,6 @@ jobs:
         uses: actions/setup-node@v7
         with:
           node-version: 24
-          registry-url: https://registry.npmjs.org
       - name: Use an npm that supports Trusted Publishing
         run: npm install -g npm@^11.5.1
       - name: Install dependencies
