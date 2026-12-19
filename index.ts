@@ -182,7 +182,7 @@ async function pullChanges(
     }
     if (end === start) {
       const token = batchTokens[end.toString()];
-      const root = doc(baseDoc, BATCH_COLLECTION, token);
+      const root = doc(collection(baseDoc, BATCH_COLLECTION), token);
 
       end++; // End is exclusive, so you need to bump it before merging below
       const [rootSnap] = await Promise.all([
@@ -328,7 +328,7 @@ async function findDeleteRefs(
   for (const table of Object.keys(params.changes)) {
     const deletedIds = params.changes[table].deleted;
     const baseSnaps = await Promise.all(
-      deletedIds.map(id => getDoc(doc(baseDoc, table, encodeURIComponent(id)))),
+      deletedIds.map(id => getDoc(doc(collection(baseDoc, table), encodeURIComponent(id)))),
     );
     const baseExists = baseSnaps.filter(snap => snap.exists());
 
@@ -352,7 +352,7 @@ async function findDeleteRefs(
     deletedIds.forEach(id =>
       delInBatchPromises.push(
         ...batchSnaps.docs.map(batch =>
-          getDoc(doc(batch.ref, table, encodeURIComponent(id))),
+          getDoc(doc(collection(batch.ref, table), encodeURIComponent(id))),
         ),
       ),
     );
@@ -424,7 +424,7 @@ async function pushAllChanges(
         // particular row/doc exists; they might be sequestered in a tokened
         // batch.
         trans.set(
-          doc(baseDoc, table, encodeURIComponent(rec.id)),
+          doc(collection(baseDoc, table), encodeURIComponent(rec.id)),
           rec,
         );
       }
@@ -711,7 +711,7 @@ class BatchWriter {
    * doesn't contain those internals.
    */
   private async write(table: string, rec: ChangeRecord) {
-    const ref = doc(this.doc, table, encodeURIComponent(rec.id));
+    const ref = doc(collection(this.doc, table), encodeURIComponent(rec.id));
     const data: ChangeRecord = {
       ...rec,
       melonFireRevision: this.revision,

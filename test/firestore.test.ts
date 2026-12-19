@@ -40,18 +40,13 @@ jest.mock("@react-native-firebase/firestore", () => {
     });
   }
 
-  // parent is a Firestore, CollectionReference or DocumentReference
-  function docFn(parent: any, ...segments: string[]): any {
-    if (segments.length === 0) {
-      return parent.doc(); // auto-id under a CollectionReference
-    }
-    if (typeof parent.doc === "function") {
-      return parent.doc(segments.join("/"));
-    }
-    // DocumentReference: no .doc(), so descend through a collection first
-    return parent
-      .collection(segments[0])
-      .doc(segments.slice(1).join("/"));
+  // Mirrors RNFB 26's modular doc(): it joins the segments and calls
+  // parent.doc(path), so a DocumentReference parent (which has no .doc())
+  // throws "undefined is not a function" on device. Don't make this mock more
+  // lenient than RNFB, or tests pass on code that crashes in the app.
+  function docFn(parent: any, path?: string, ...segments: string[]): any {
+    const resolved = segments.length ? [path, ...segments].join("/") : path;
+    return resolved === undefined ? parent.doc() : parent.doc(resolved);
   }
 
   return {
@@ -385,7 +380,7 @@ describe("Melon Fire", () => {
     expect(res.changes.entries.deleted.length).toBe(1);
     expect(res.changes.entries.deleted[0]).toBe("bbb");
 
-    const delSnap = await getDoc(doc(profile, "entries", "bbb"));
+    const delSnap = await getDoc(doc(collection(profile, "entries"), "bbb"));
     expect(delSnap.exists()).toBe(false);
   });
 
@@ -440,7 +435,7 @@ describe("Melon Fire", () => {
     expect(res.changes.entries.updated.length).toBe(0);
 
     // Now check that firestore doesn't have 218 anymore
-    const delSnap = await getDoc(doc(batches.docs[0].ref, "entries", "218"));
+    const delSnap = await getDoc(doc(collection(batches.docs[0].ref, "entries"), "218"));
     expect(delSnap.exists()).toBe(false);
 
     // Finally verify that a pull from the beginning of time won't even show
