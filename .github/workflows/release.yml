@@ -5,8 +5,9 @@
 # does what `npm run release` does locally: bumps package.json, commits
 # "Release x.y.z", tags x.y.z, publishes, then pushes. Releases only run from
 # main (.release-it.json). The push uses GITHUB_TOKEN, so main must stay
-# pushable by Actions. If the push ever fails after publishing, tag and push
-# the published version's commit by hand.
+# pushable by Actions. If the push ever fails after publishing, recreate the
+# release on main by hand: `npm version x.y.z --no-git-tag-version`, commit
+# "Release x.y.z", `git tag -a x.y.z -m "Release x.y.z"`, push with tags.
 name: Release
 on:
   workflow_dispatch:
