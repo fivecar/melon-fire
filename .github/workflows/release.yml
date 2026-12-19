@@ -1,0 +1,53 @@
+# Releases to npm with Trusted Publishing (OIDC): no npm token. npm's trusted
+# publisher for this package must name this repo and this file, release.yml.
+#
+# Run it from the Actions tab ("Run workflow") and pick the version bump. It
+# does what `npm run release` does locally: bumps package.json, commits
+# "Release x.y.z", tags x.y.z, pushes, and publishes.
+name: Release
+on:
+  workflow_dispatch:
+    inputs:
+      increment:
+        description: Version bump
+        required: true
+        type: choice
+        options:
+          - patch
+          - minor
+          - major
+
+# One release at a time.
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: Release
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write # push the release commit and tag
+      id-token: write # npm Trusted Publishing and provenance
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          registry-url: https://registry.npmjs.org
+      - name: Use an npm that supports Trusted Publishing
+        run: npm install -g npm@^11.5.1
+      - name: Install dependencies
+        run: npm ci
+      - name: Set the git identity for the release commit
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+      - name: Release
+        # npm.skipChecks: release-it's `npm whoami` check can't pass with OIDC,
+        # which only authenticates `npm publish` itself.
+        run: npx release-it ${{ inputs.increment }} --ci --npm.skipChecks
