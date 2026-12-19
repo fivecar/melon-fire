@@ -50,4 +50,6 @@ jobs:
       - name: Release
         # npm.skipChecks: release-it's `npm whoami` check can't pass with OIDC,
         # which only authenticates `npm publish` itself.
-        run: npx release-it ${{ inputs.increment }} --ci --npm.skipChecks
+        env:
+          INCREMENT: ${{ inputs.increment }}
+        run: npx release-it "$INCREMENT" --ci --npm.skipChecks
