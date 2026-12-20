@@ -17,9 +17,9 @@ import {
 } from "@react-native-firebase/firestore";
 import { exportsForTesting } from "../index";
 
-// Implements the subset of the @react-native-firebase/firestore v26 modular API
-// that melon-fire uses, on top of the namespaced web SDK exposed by
-// @firebase/rules-unit-testing (which talks to the Firestore emulator).
+// Implements the subset of the @react-native-firebase/firestore modular API
+// (v26 and v27) that melon-fire uses, on top of the namespaced web SDK exposed
+// by @firebase/rules-unit-testing (which talks to the Firestore emulator).
 jest.mock("@react-native-firebase/firestore", () => {
   const db = mockInitializeTestApp({
     projectId: PROJECT_ID,
@@ -40,7 +40,7 @@ jest.mock("@react-native-firebase/firestore", () => {
     });
   }
 
-  // Mirrors RNFB 26's modular doc(): it joins the segments and calls
+  // Mirrors RNFB 26/27 modular doc(): it joins the segments and calls
   // parent.doc(path), so a DocumentReference parent (which has no .doc())
   // throws "undefined is not a function" on device. Don't make this mock more
   // lenient than RNFB, or tests pass on code that crashes in the app.
