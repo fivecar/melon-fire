@@ -102,6 +102,10 @@ const LARGE_TRANSACTION_ATTEMPTS = 2;
 // SDK's own attempts on top.
 const PUBLISH_ATTEMPTS = 3;
 
+// Adding up the size of all rows takes seconds for a large library on an old
+// phone, and the app can't react to anything meanwhile.
+const ROWS_BETWEEN_PAUSES = 250;
+
 const DEFAULT_LIMITS: PushLimits = {
   transactionRows: MAX_TRANSACTION_ROWS,
   transactionBytes: MAX_TRANSACTION_BYTES,
@@ -194,7 +198,7 @@ export async function pushChanges(
     path: "transaction",
     baseDoc,
     revision: lastPulledAt,
-    rows: listRows(baseDoc, changes),
+    rows: await listRows(baseDoc, changes),
     deletions,
     leftOver: [],
   };
@@ -224,25 +228,27 @@ export async function pushChanges(
 }
 
 /** Only points to the rows: a second copy of a large library may not fit. */
-function listRows(
+async function listRows(
   baseDoc: DocumentReference,
   changes: SyncDatabaseChangeSet,
-): RowToPush[] {
+): Promise<RowToPush[]> {
   const rows: RowToPush[] = [];
 
-  Object.keys(changes).forEach(table => {
-    const { created, updated } = changes[table];
+  for (const table of Object.keys(changes)) {
+    for (const row of changes[table].created.concat(changes[table].updated)) {
+      const path = `${baseDoc.path}/${table}/${encodeURIComponent(row.id)}`;
+      const bytes = documentBytes(path, toStoredRow(row, 0));
+      rows.push({ table, row, bytes });
 
-    [created, updated].forEach(raws =>
-      raws.forEach(row => {
-        const path = `${baseDoc.path}/${table}/${encodeURIComponent(row.id)}`;
-        const bytes = documentBytes(path, toStoredRow(row, 0));
-        rows.push({ table, row, bytes });
-      }),
-    );
-  });
+      if (rows.length % ROWS_BETWEEN_PAUSES === 0) {
+        await letAppRun();
+      }
+    }
+  }
   return rows;
 }
+
+const letAppRun = () => new Promise<void>(resolve => setTimeout(resolve, 0));
 
 /** Fills one document after the other, in the order given. */
 function listDeletions(
