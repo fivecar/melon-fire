@@ -37,10 +37,12 @@ async function onSyncButtonPushOrRandomTimer(
 }
 ```
 
-### Upgrading to v5.0: deploy a security rule first
+### Upgrading to v5.0: breaking changes
 
-What's stored in Firestore hasn't changed, so v3, v4 and v5 can share a backup.
-But if any of your users might still run v4 or older, **deploy the following rule
+#### 1. Deploy a security rule first
+
+What's stored in Firestore hasn't changed, so v3, v4 and v5 can share a backup,
+and there's nothing to migrate. But if any of your users might still run v4 or older, **deploy the following rule
 before you ship v5 to anyone**, and keep it for as long as those versions are
 around:
 
@@ -72,17 +74,26 @@ with every large push. v5 sends a row once, so what an old version hides would
 stay hidden. With the rule, the old version's push is refused, and it pulls and
 tries again.
 
-Other things that change in v5:
+#### 2. Syncing can fail where it used to go on
 
-- `syncMelonFire` resolves to a summary of what it did, and takes options (see
-  below).
 - Pulling needs a connection. Earlier versions could take Firestore's empty offline
   cache for an empty backup and never look again. v5 throws, and the next sync
   starts over from where it was. For databases that were synced by an older version,
   there's `restoreMissingRows`.
 - `syncMelonFire` throws a `ServerBehindError` when the backup is older than what
-  the device has already seen, for example because you reset it. Earlier versions
-  went on and stored only what was new.
+  the device has already seen, for example because you reset or deleted it. Earlier
+  versions went on and stored only what was new, so a restore had only that. Nothing
+  is lost on the device, but it doesn't push until the backup is back: MelonFire has
+  no way yet to send everything again.
+- `syncMelonFire` throws a `BackupDamagedError` when a document in `melonBatches`
+  that it needs is gone. Don't delete documents from `melonBatches` or
+  `melonDeletes`, not even old ones: together with your tables' collections, they are
+  the backup.
+
+#### 3. Also different
+
+- `syncMelonFire` resolves to a summary of what it did, and takes options (see
+  below).
 - Documents of rows you've deleted stay in Firestore. MelonFire's list of deletions
   is what keeps them from coming back. If you need them gone, delete them yourself
   along with the whole backup.
