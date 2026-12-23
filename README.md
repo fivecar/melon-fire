@@ -214,6 +214,8 @@ know](mailto:philip@sparkanvil.com).
   it. If you use MelonFire in the meantime, just realize this means that
   migrations won't work (i.e. if you start changing your schema, this library
   won't maintain consistent data for you).
+- A row that Firestore refuses, such as one above its limit of 1 MiB per document,
+  keeps everything from being pushed until the row is changed or deleted.
 - The amount of storage needed in Firestore could exceed your database size,
   depending on your usage pattern. As described in the Architecture section
   above, MelonFire replicates records when you push more than 2,000 changes (or

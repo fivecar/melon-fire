@@ -614,7 +614,7 @@ describe("a transaction that's refused", () => {
     { code: "firestore/permission-denied", message: "" },
     { code: "firestore/unknown", message: "Transaction too big." },
     { code: undefined, message: "Transaction too big." },
-  ])("isn't staged for any other reason ($code)", async error => {
+  ])("isn't staged for any other reason if small ($code)", async error => {
     const profile = newProfile();
     const phone = await phoneWithChanges(profile);
     const transactions = aroundEachTransaction(profile, () => {
@@ -624,6 +624,41 @@ describe("a transaction that's refused", () => {
     await expect(syncMelonFire(phone, profile)).rejects.toBe(error);
     expect(transactions).toHaveBeenCalledTimes(2); // One for each try
     expect((await unsyncedIds(phone)).length).toBe(CHANGES);
+  });
+
+  // On a bad connection, one long request may never get through
+  test("is staged for any reason if it's large", async () => {
+    for (const limits of [{ stagingGroupRows: 4 }, { stagingGroupBytes: 1 }]) {
+      const profile = newProfile();
+      const phone = await phoneWithChanges(profile);
+      aroundEachTransaction(profile, (n, run) => {
+        if (n === 1) {
+          throw UNAVAILABLE;
+        }
+        return run();
+      });
+
+      const summary = await syncWith(limits)(phone, profile);
+      jest.restoreAllMocks();
+      expect(summary.push).toMatchObject({ path: "staged", revision: 2 });
+      expect(summary.retriedAfter).toBeUndefined();
+      await expectBackedUp(phone, profile);
+    }
+  });
+
+  test("isn't staged if another device was faster", async () => {
+    const profile = newProfile();
+    const phone = await phoneWithChanges(profile);
+    let revision = 1;
+    const transactions = aroundEachTransaction(profile, async (_, run) => {
+      await writeRevision(profile, ++revision, {});
+      return run();
+    });
+
+    await expect(
+      syncWith({ stagingGroupRows: 1 })(phone, profile),
+    ).rejects.toBeInstanceOf(RevisionMovedError);
+    expect(transactions).toHaveBeenCalledTimes(2); // One for each try
   });
 
   test("fails if staging does too", async () => {

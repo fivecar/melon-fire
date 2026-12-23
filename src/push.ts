@@ -205,8 +205,7 @@ export async function pushChanges(
       await pushInTransaction(upload, limits);
       return resultOf(upload);
     } catch (err) {
-      // If it has landed after all, publishing finds that the revision moved.
-      if (!REFUSAL_CODES.includes(err?.code)) {
+      if (!isWorthStaging(err, upload, limits)) {
         throw err;
       }
     }
@@ -338,13 +337,26 @@ function fitsTransaction(upload: Upload, limits: PushLimits) {
   return rows <= limits.transactionRows && bytes <= limits.transactionBytes;
 }
 
+/** Whether staging would send it in several requests. */
+const isLarge = ({ rows }: Upload, limits: PushLimits) =>
+  rows.length > limits.stagingGroupRows ||
+  countBytes(rows) > limits.stagingGroupBytes;
+
+/**
+ * Whether staging can get through where a transaction failed with `err`. It can
+ * for a large one whatever the reason, unless another device was faster: on a bad
+ * connection, one long request may fail every time.
+ *
+ * It's safe even if the transaction has landed after all, or still does. Whichever
+ * of the two comes first, the other finds that the revision has moved.
+ */
+const isWorthStaging = (err: any, upload: Upload, limits: PushLimits) =>
+  REFUSAL_CODES.includes(err?.code) ||
+  (isLarge(upload, limits) && !(err instanceof RevisionMovedError));
+
 /** Requires that the upload fits, see fitsTransaction(). */
-async function pushInTransaction(
-  { baseDoc, revision, rows, deletions }: Upload,
-  { stagingGroupRows, stagingGroupBytes }: PushLimits,
-) {
-  const isLarge =
-    rows.length > stagingGroupRows || countBytes(rows) > stagingGroupBytes;
+async function pushInTransaction(upload: Upload, limits: PushLimits) {
+  const { baseDoc, revision, rows, deletions } = upload;
 
   await runTransaction(
     baseDoc.firestore,
@@ -364,7 +376,9 @@ async function pushInTransaction(
       // Merging to not overwrite any batch tokens.
       trans.set(baseDoc, updatedBase, { merge: true });
     },
-    isLarge ? { maxAttempts: LARGE_TRANSACTION_ATTEMPTS } : undefined,
+    isLarge(upload, limits)
+      ? { maxAttempts: LARGE_TRANSACTION_ATTEMPTS }
+      : undefined,
   );
 }
 
