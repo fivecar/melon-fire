@@ -84,7 +84,8 @@ tries again.
   the device has already seen, for example because you reset or deleted it. Earlier
   versions went on and stored only what was new, so a restore had only that. Nothing
   is lost on the device, but it doesn't push until the backup is back: MelonFire has
-  no way yet to send everything again.
+  no way yet to send everything again. (If other devices have pushed to the new
+  backup until it's past this device's position, the device can't notice.)
 - `syncMelonFire` throws a `BackupDamagedError` when a document in `melonBatches`
   that it needs is gone. Don't delete documents from `melonBatches` or
   `melonDeletes`, not even old ones: together with your tables' collections, they are
@@ -96,7 +97,14 @@ tries again.
   below).
 - Documents of rows you've deleted stay in Firestore. MelonFire's list of deletions
   is what keeps them from coming back. If you need them gone, delete them yourself
-  along with the whole backup.
+  along with the whole backup. **If anything else reads MelonFire's collections**, such
+  as a web page or a Cloud Function, it now finds deleted rows there. It has to leave
+  out what `melonDeletes` and the documents in `melonBatches` list as deleted, unless
+  the row has a higher `melonFireRevision`.
+- A deletion from another device no longer removes a row that was added on this device
+  and hasn't been pushed yet. v4 never marked rows as synced after a push of 500
+  changes or more, so on a device that made one, deletions from elsewhere may not
+  arrive until its first push with v5, which brings those rows back everywhere.
 
 ### Options and results
 
