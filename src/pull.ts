@@ -1,0 +1,309 @@
+import { DirtyRaw } from "@nozbe/watermelondb";
+import { SyncDatabaseChangeSet } from "@nozbe/watermelondb/sync";
+import {
+  collection,
+  doc,
+  DocumentReference,
+  getDocFromServer,
+  getDocsFromServer,
+  orderBy,
+  query,
+  where,
+} from "@react-native-firebase/firestore";
+import { BackupDamagedError, ServerBehindError } from "./errors";
+import {
+  BATCH_COLLECTION,
+  ChangeRecordWithWatermelonInternals,
+  DELETE_COLLECTION,
+  DeleteRecord,
+  MelonBatchDoc,
+  MIN_REVISION,
+  removeMelonFields,
+  removeWatermelonInternals,
+  ServerState,
+  serverStateFrom,
+  TableDeletes,
+} from "./format";
+import { TableRows } from "./localState";
+
+interface Change {
+  revision: number;
+  row?: DirtyRaw; // Missing if it's a deletion
+}
+
+// The latest change of every row that was read. Ids are the rows' own, not
+// url-encoded.
+type LatestChanges = Map<string, Map<string, Change>>; // by table, then id
+
+export interface SavedState {
+  lastPulledAt?: number | null; // The position: the revision to pull from next
+  lastPushedRevision?: number | null;
+}
+
+export interface PulledChanges {
+  // What a normal pull brings: everything from the saved position on. Note we
+  // only ever have updates (and no creates) because we use sendCreatedAsUpdated:
+  // true in the sync config.
+  changes: SyncDatabaseChangeSet;
+  // Rows whose latest change is below the saved position. None unless
+  // `fromRevision` is.
+  olderRows: TableRows;
+  timestamp: number;
+  isFullRead: boolean;
+}
+
+/*
+Pull is more complicated that it sounds because of batching limits in Firestore.
+Tables of records (rows in the DB == docs in our backup) are kept as collections
+under baseDoc when possible (i.e. when firestore batches allow atomic commits),
+but larger changes are atomically added as subDocs in the baseDoc/melonBatches
+collection.
+
+This means, whenever pulling a set of revisions, we need to look for each of them
+in baseDoc or melonBatches as appropriate, and keep the latest change per row.
+
+Everything is read from the server. The SDK's cache would answer when there's no
+connection, and an empty cache looks like an empty backup: the position would
+move past rows that were never read. So any failed read has to throw.
+
+A note on "timestamps": we don't use them, so that we avoid tricky sync issues
+where timestamps might be different on different machines (though I'm told large
+scale cloud systems like Firestore might guarantee that timestamps are the same
+across all machines). Instead, we use a revision number that's incremented each
+time you write. So when you pull, the returned timestamp will be one revision
+beyond the last written revision (i.e. it's exclusive); when you push, you'll
+push at the same timestamp as when you last pulled.
+*/
+export async function pullChanges(
+  tables: string[],
+  baseDoc: DocumentReference,
+  saved: SavedState,
+  fromRevision = saved.lastPulledAt ?? MIN_REVISION,
+): Promise<PulledChanges> {
+  const server = await readServerState(baseDoc);
+  assertNotBehind(server, saved);
+
+  const { latest, nextRevision } = await readChanges(
+    tables,
+    baseDoc,
+    fromRevision,
+    server,
+  );
+
+  return {
+    ...splitAtPosition(latest, saved.lastPulledAt ?? MIN_REVISION),
+    timestamp: nextRevision,
+    isFullRead: fromRevision === MIN_REVISION,
+  };
+}
+
+const readServerState = async (baseDoc: DocumentReference) =>
+  serverStateFrom(await getDocFromServer(baseDoc));
+
+function assertNotBehind(
+  { nextRevision }: ServerState,
+  { lastPulledAt, lastPushedRevision }: SavedState,
+) {
+  if (!lastPulledAt) {
+    return;
+  }
+  // The position stays at the revision this phone pushed until the next pull, so
+  // on its own it wouldn't show that exactly that push is gone.
+  const expected = Math.max(lastPulledAt, (lastPushedRevision ?? 0) + 1);
+
+  if (nextRevision < expected) {
+    throw new ServerBehindError(expected, nextRevision);
+  }
+}
+
+/**
+ * Reads from `fromRevision` until there's nothing newer. A push that lands while
+ * we read moves rows to its own revision, out of the range that's being read.
+ * They'd be missed if we didn't look again and go on from where we stopped.
+ */
+async function readChanges(
+  tables: string[],
+  baseDoc: DocumentReference,
+  fromRevision: number,
+  server: ServerState,
+): Promise<{ latest: LatestChanges; nextRevision: number }> {
+  const latest: LatestChanges = new Map(
+    tables.map(table => [table, new Map()]),
+  );
+  let start = fromRevision;
+  let current = server;
+
+  while (start < current.nextRevision) {
+    await readRevisions(baseDoc, start, current, latest);
+    start = current.nextRevision;
+    current = await readServerState(baseDoc);
+  }
+  if (current.nextRevision < start) {
+    throw new ServerBehindError(start, current.nextRevision);
+  }
+
+  return { latest, nextRevision: start };
+}
+
+// It's much faster to pull changes over multiple revisions when they're
+// contiguous in baseDoc -- so we go through revisions here in baseDoc clumps
+// until they're interrupted by a melonBatch.
+async function readRevisions(
+  baseDoc: DocumentReference,
+  fromRevision: number,
+  { nextRevision, batchTokens }: ServerState,
+  latest: LatestChanges,
+) {
+  let start = fromRevision;
+
+  while (start < nextRevision) {
+    let end = start + 1; // Exclusive
+
+    if (start in batchTokens) {
+      await readBatch(baseDoc, batchTokens[start], start, latest);
+    } else {
+      while (end < nextRevision && !(end in batchTokens)) {
+        end++;
+      }
+      await Promise.all([
+        readRows(baseDoc, start, end, latest),
+        readDeletions(baseDoc, start, end, latest),
+      ]);
+    }
+    start = end;
+  }
+}
+
+async function readBatch(
+  baseDoc: DocumentReference,
+  token: string,
+  revision: number,
+  latest: LatestChanges,
+) {
+  const batchDoc = doc(collection(baseDoc, BATCH_COLLECTION), token);
+  const [batchSnap] = await Promise.all([
+    getDocFromServer(batchDoc),
+    readRows(batchDoc, revision, revision + 1, latest),
+  ]);
+
+  // It's published together with its token, so this backup is damaged. Going on
+  // would skip the batch's deletions for good.
+  if (!batchSnap.exists()) {
+    throw new BackupDamagedError(revision, token);
+  }
+  keepDeletions(latest, revision, (batchSnap.data() as MelonBatchDoc).deletes);
+}
+
+/** `root` is the baseDoc or a batchDoc. */
+async function readRows(
+  root: DocumentReference,
+  startRevision: number,
+  endRevision: number, // exclusive!
+  latest: LatestChanges,
+) {
+  await Promise.all(
+    Array.from(latest.keys()).map(async table => {
+      const snaps = await getDocsFromServer(
+        query(
+          collection(root, table),
+          where("melonFireRevision", ">=", startRevision),
+          where("melonFireRevision", "<", endRevision),
+          orderBy("melonFireRevision"),
+        ),
+      );
+
+      snaps.docs.forEach(snap => {
+        // We shouldn't have uploaded those internals... but now we have to
+        // accept that our type, coming out of the cloud, will always have the
+        // possibility of having internals.
+        const stored = snap.data() as ChangeRecordWithWatermelonInternals;
+        const revision = stored.melonFireRevision;
+        const row = removeMelonFields(removeWatermelonInternals(stored));
+
+        keepLatest(latest, table, row.id, { revision, row });
+      });
+    }),
+  );
+}
+
+async function readDeletions(
+  baseDoc: DocumentReference,
+  startRevision: number,
+  endRevision: number, // exclusive!
+  latest: LatestChanges,
+) {
+  const snaps = await getDocsFromServer(
+    query(
+      collection(baseDoc, DELETE_COLLECTION),
+      where("revision", ">=", startRevision),
+      where("revision", "<", endRevision),
+    ),
+  );
+
+  snaps.docs.forEach(snap => {
+    const { revision, deletes } = snap.data() as DeleteRecord;
+    keepDeletions(latest, revision, deletes);
+  });
+}
+
+function keepDeletions(
+  latest: LatestChanges,
+  revision: number,
+  deletes: TableDeletes,
+) {
+  Object.keys(deletes).forEach(table =>
+    deletes[table].forEach(id =>
+      keepLatest(latest, table, decodeURIComponent(id), { revision }),
+    ),
+  );
+}
+
+/** A deletion wins over a row of the same revision. */
+function keepLatest(
+  latest: LatestChanges,
+  table: string,
+  id: string,
+  change: Change,
+) {
+  const changes = latest.get(table);
+  if (!changes) {
+    return; // Written by an app version that has more tables than this one
+  }
+
+  const known = changes.get(id);
+  if (
+    !known ||
+    change.revision > known.revision ||
+    (change.revision === known.revision && !change.row)
+  ) {
+    changes.set(id, change);
+  }
+}
+
+function splitAtPosition(
+  latest: LatestChanges,
+  position: number,
+): Pick<PulledChanges, "changes" | "olderRows"> {
+  const changes: SyncDatabaseChangeSet = {};
+  const olderRows: TableRows = {};
+
+  latest.forEach((tableChanges, table) => {
+    changes[table] = { created: [], updated: [], deleted: [] };
+    olderRows[table] = [];
+
+    tableChanges.forEach(({ revision, row }, id) => {
+      if (revision < position) {
+        // Older deletions have done their part: they've replaced older rows.
+        if (row) {
+          olderRows[table].push(row);
+        }
+      } else if (row) {
+        changes[table].updated.push(row);
+      } else {
+        changes[table].deleted.push(id);
+      }
+    });
+  });
+
+  return { changes, olderRows };
+}

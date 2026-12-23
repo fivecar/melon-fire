@@ -1,13 +1,8 @@
 /**
  * I got this from https://github.com/firebase/quickstart-testing
  */
-import {
-  apps,
-  clearFirestoreData,
-  initializeTestApp as mockInitializeTestApp,
-} from "@firebase/rules-unit-testing";
+import { clearFirestoreData } from "@firebase/rules-unit-testing";
 import { afterAll, describe, expect, jest, test } from "@jest/globals";
-import http from "http";
 import {
   collection,
   doc,
@@ -16,93 +11,20 @@ import {
   getFirestore,
 } from "@react-native-firebase/firestore";
 import { exportsForTesting } from "../index";
+import { closeClients, PROJECT_ID } from "./rnfbFirestoreMock";
 
-// Implements the subset of the @react-native-firebase/firestore modular API
-// (v26 and v27) that melon-fire uses, on top of the namespaced web SDK exposed
-// by @firebase/rules-unit-testing (which talks to the Firestore emulator).
-jest.mock("@react-native-firebase/firestore", () => {
-  const db = mockInitializeTestApp({
-    projectId: PROJECT_ID,
-    auth: null,
-  }).firestore();
+jest.mock("@react-native-firebase/firestore", () =>
+  require("./rnfbFirestoreMock"),
+);
 
-  // RNFB snapshots expose exists() as a method; the web v8 SDK uses a property.
-  function wrapSnapshot(snap: any): any {
-    return new Proxy(snap, {
-      get(target, prop) {
-        if (prop === "exists") {
-          const existsValue = target.exists;
-          return () => existsValue;
-        }
-        const value = target[prop];
-        return typeof value === "function" ? value.bind(target) : value;
-      },
-    });
-  }
-
-  // Mirrors RNFB 26/27 modular doc(): it joins the segments and calls
-  // parent.doc(path), so a DocumentReference parent (which has no .doc())
-  // throws "undefined is not a function" on device. Don't make this mock more
-  // lenient than RNFB, or tests pass on code that crashes in the app.
-  function docFn(parent: any, path?: string, ...segments: string[]): any {
-    const resolved = segments.length ? [path, ...segments].join("/") : path;
-    return resolved === undefined ? parent.doc() : parent.doc(resolved);
-  }
-
-  return {
-    __esModule: true,
-    getFirestore: () => db,
-    doc: docFn,
-    collection: (parent: any, ...segments: string[]) =>
-      parent.collection(segments.join("/")),
-    query: (q: any, ...constraints: Array<(q: any) => any>) =>
-      constraints.reduce((acc, constraint) => constraint(acc), q),
-    where:
-      (...args: any[]) =>
-      (q: any) =>
-        q.where(...args),
-    orderBy:
-      (...args: any[]) =>
-      (q: any) =>
-        q.orderBy(...args),
-    getDoc: async (ref: any) => wrapSnapshot(await ref.get()),
-    getDocs: async (q: any) => {
-      const snap = await q.get();
-      return {
-        empty: snap.empty,
-        size: snap.size,
-        docs: snap.docs.map(wrapSnapshot),
-      };
-    },
-    runTransaction: (firestore: any, fn: (trans: any) => Promise<any>) =>
-      firestore.runTransaction(fn),
-    writeBatch: (firestore: any) => firestore.batch(),
-  };
-});
-jest.setTimeout(15000);
-
-const { pullChanges, pushChanges, countChanges } = exportsForTesting;
-
-/**
- * The emulator will accept any project ID for testing.
- */
-const PROJECT_ID = "melon-fire-test";
+const { pullChanges, pushChanges } = exportsForTesting;
 
 beforeEach(async () => {
   // Clear the database between tests
   await clearFirestoreData({ projectId: PROJECT_ID });
 });
 
-afterAll(async () => {
-  // Delete all the FirebaseApp instances created during testing
-  // Note: this does not affect or clear any data
-  await Promise.all(apps().map(app => app.delete()));
-
-  // clearFirestoreData() talks to the emulator via the `request` library, which
-  // uses Node's global HTTP agent. Since Node 19 that agent keeps sockets alive,
-  // so close the pooled socket rather than leave it open after the suite.
-  http.globalAgent.destroy();
-});
+afterAll(closeClients);
 
 describe("Melon Fire", () => {
   test("performs first pull", async () => {
@@ -266,48 +188,6 @@ describe("Melon Fire", () => {
     expect(res.timestamp).toBe(3);
   });
 
-  test("counts rows correctly", async () => {
-    const created = [];
-    const updated = [];
-    const deleted = [];
-    const rowsPerType = 2480;
-
-    for (let i = 0; i < rowsPerType; i++) {
-      created.push({ id: i.toString(), data: "hello" });
-    }
-
-    const createChanges = await countChanges(
-      {
-        entries: { created, updated, deleted },
-      },
-      0,
-    );
-    expect(createChanges).toBe(rowsPerType);
-
-    for (let i = 0; i < rowsPerType; i++) {
-      updated.push({ id: i.toString(), data: "hello" });
-    }
-    const updateChanges = await countChanges(
-      {
-        entries: { created, updated, deleted },
-      },
-      0,
-    );
-    expect(updateChanges).toBe(rowsPerType * 2); // includes creates!
-
-    for (let i = 0; i < rowsPerType; i++) {
-      deleted.push(i.toString());
-    }
-    const deleteChanges = await countChanges(
-      {
-        entries: { created, updated, deleted },
-      },
-      deleted.length,
-    );
-    // Deletion changes have one additional write, which is the DeleteRecord doc
-    expect(deleteChanges).toBe(rowsPerType * 3 + 1);
-  });
-
   test("pushes batches correctly", async () => {
     const profile = doc(getFirestore(), "backups", "golf");
     const created = [];
@@ -345,7 +225,7 @@ describe("Melon Fire", () => {
     expect(res.changes.entries.deleted.length).toBe(0);
   });
 
-  test("deletes rows from baseDoc", async () => {
+  test("deletes rows in baseDoc", async () => {
     const profile = doc(getFirestore(), "backups", "hotel");
 
     await pushChanges(profile, {
@@ -380,14 +260,15 @@ describe("Melon Fire", () => {
     expect(res.changes.entries.deleted.length).toBe(1);
     expect(res.changes.entries.deleted[0]).toBe("bbb");
 
+    // The old copy stays, but the deletion is newer
     const delSnap = await getDoc(doc(collection(profile, "entries"), "bbb"));
-    expect(delSnap.exists()).toBe(false);
+    expect(delSnap.exists()).toBe(true);
   });
 
-  test("deletes rows from batches", async () => {
+  test("deletes rows in batches", async () => {
     const profile = doc(getFirestore(), "backups", "india");
     const created = [];
-    const totalCreated = 1001;
+    const totalCreated = 2001;
 
     for (let i = 0; i < totalCreated; i++) {
       created.push({ id: i.toString(), data: "hello" });
@@ -434,12 +315,14 @@ describe("Melon Fire", () => {
     expect(res.changes.entries.deleted.length).toBe(1);
     expect(res.changes.entries.updated.length).toBe(0);
 
-    // Now check that firestore doesn't have 218 anymore
-    const delSnap = await getDoc(doc(collection(batches.docs[0].ref, "entries"), "218"));
-    expect(delSnap.exists()).toBe(false);
+    // The batch still has its copy of 218
+    const delSnap = await getDoc(
+      doc(collection(batches.docs[0].ref, "entries"), "218"),
+    );
+    expect(delSnap.exists()).toBe(true);
 
-    // Finally verify that a pull from the beginning of time won't even show
-    // 218 ever existed.
+    // Finally verify that a pull from the beginning of time doesn't bring
+    // 218 back.
     const fullPull = await pullChanges(["entries"], profile, {
       lastPulledAt: null,
     });
