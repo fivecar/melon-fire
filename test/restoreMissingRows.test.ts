@@ -234,6 +234,7 @@ test("keeps a row that was added while shouldAdd was thinking", async () => {
 test("asks nothing if nothing is missing", async () => {
   const phone = openDatabase();
   await syncMelonFire4(phone, profile);
+  expect(await getReadState(phone)).toBe("unverified");
   const shouldAdd = no();
 
   expect(await restoreMissingRows(phone, profile, { shouldAdd })).toEqual({
@@ -258,6 +259,26 @@ test("is a plain first pull without a position", async () => {
   expect((await contents(phone)).entries.length).toBe(4);
   expect(await positionOf(phone)).toBe(3);
   expect(await getReadState(phone)).toBe("complete");
+});
+
+test("completes on a brand-new account, which has no document yet", async () => {
+  const account = newProfile();
+  const phone = openDatabase();
+  const shouldAdd = no();
+  const nothing = { added: false, missingRows: 0, pulledRows: 0 };
+
+  expect(await restoreMissingRows(phone, account, { shouldAdd })).toEqual(
+    nothing,
+  );
+  expect(await getReadState(phone)).toBe("complete");
+  expect(await positionOf(phone)).toBe(1);
+
+  // Now with a position, but still without a document
+  expect(await restoreMissingRows(phone, account, { shouldAdd })).toEqual(
+    nothing,
+  );
+  expect(shouldAdd).not.toHaveBeenCalled();
+  expect((await account.get()).exists()).toBe(false);
 });
 
 describe("changes nothing", () => {

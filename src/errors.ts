@@ -23,3 +23,14 @@ export class RevisionMovedError extends Error {
     );
   }
 }
+
+/** A part of the backup is missing. Going on would skip it for good. */
+export class BackupDamagedError extends Error {
+  readonly name = "MelonFireBackupDamagedError";
+
+  constructor(revision: number, token: string) {
+    super(
+      `The backup is damaged: revision ${revision} is in batch ${token}, which doesn't exist`,
+    );
+  }
+}

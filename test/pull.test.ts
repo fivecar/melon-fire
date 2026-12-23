@@ -10,6 +10,7 @@ import {
 import { Database } from "@nozbe/watermelondb";
 import { syncMelonFire as syncMelonFire4 } from "melon-fire-4.0.3";
 import {
+  BackupDamagedError,
   getReadState,
   restoreMissingRows,
   ServerBehindError,
@@ -540,7 +541,10 @@ describe("what's stored in the backup", () => {
     const { melonBatchTokens } = (await profile.get()).data();
     await profile.collection("melonBatches").doc(melonBatchTokens[2]).delete();
 
-    await expect(syncMelonFire(phone, profile)).rejects.toThrow(
+    const damaged = await syncMelonFire(phone, profile).catch(err => err);
+    expect(damaged).toBeInstanceOf(BackupDamagedError);
+    expect(damaged.name).toBe("MelonFireBackupDamagedError");
+    expect(damaged.message).toContain(
       `revision 2 is in batch ${melonBatchTokens[2]}, which doesn't exist`,
     );
     expect(await entryIdsIn(phone)).toEqual([]);

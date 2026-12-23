@@ -50,6 +50,9 @@ export async function getLastPushedRevision(
   return parseInt(revision, 10) || null;
 }
 
+export const setLastPushedRevision = (database: Database, revision: number) =>
+  database.adapter.setLocal(LAST_PUSHED_REVISION_KEY, String(revision));
+
 /**
  * The database to pass to synchronize() so that `hooks` run right before and
  * after it applies what was pulled.

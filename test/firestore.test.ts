@@ -17,7 +17,7 @@ jest.mock("@react-native-firebase/firestore", () =>
   require("./rnfbFirestoreMock"),
 );
 
-const { pullChanges, pushChanges, countChanges } = exportsForTesting;
+const { pullChanges, pushChanges } = exportsForTesting;
 
 beforeEach(async () => {
   // Clear the database between tests
@@ -188,48 +188,6 @@ describe("Melon Fire", () => {
     expect(res.timestamp).toBe(3);
   });
 
-  test("counts rows correctly", async () => {
-    const created = [];
-    const updated = [];
-    const deleted = [];
-    const rowsPerType = 2480;
-
-    for (let i = 0; i < rowsPerType; i++) {
-      created.push({ id: i.toString(), data: "hello" });
-    }
-
-    const createChanges = await countChanges(
-      {
-        entries: { created, updated, deleted },
-      },
-      0,
-    );
-    expect(createChanges).toBe(rowsPerType);
-
-    for (let i = 0; i < rowsPerType; i++) {
-      updated.push({ id: i.toString(), data: "hello" });
-    }
-    const updateChanges = await countChanges(
-      {
-        entries: { created, updated, deleted },
-      },
-      0,
-    );
-    expect(updateChanges).toBe(rowsPerType * 2); // includes creates!
-
-    for (let i = 0; i < rowsPerType; i++) {
-      deleted.push(i.toString());
-    }
-    const deleteChanges = await countChanges(
-      {
-        entries: { created, updated, deleted },
-      },
-      deleted.length,
-    );
-    // Deletion changes have one additional write, which is the DeleteRecord doc
-    expect(deleteChanges).toBe(rowsPerType * 3 + 1);
-  });
-
   test("pushes batches correctly", async () => {
     const profile = doc(getFirestore(), "backups", "golf");
     const created = [];
@@ -267,7 +225,7 @@ describe("Melon Fire", () => {
     expect(res.changes.entries.deleted.length).toBe(0);
   });
 
-  test("deletes rows from baseDoc", async () => {
+  test("deletes rows in baseDoc", async () => {
     const profile = doc(getFirestore(), "backups", "hotel");
 
     await pushChanges(profile, {
@@ -302,14 +260,15 @@ describe("Melon Fire", () => {
     expect(res.changes.entries.deleted.length).toBe(1);
     expect(res.changes.entries.deleted[0]).toBe("bbb");
 
+    // The old copy stays, but the deletion is newer
     const delSnap = await getDoc(doc(collection(profile, "entries"), "bbb"));
-    expect(delSnap.exists()).toBe(false);
+    expect(delSnap.exists()).toBe(true);
   });
 
-  test("deletes rows from batches", async () => {
+  test("deletes rows in batches", async () => {
     const profile = doc(getFirestore(), "backups", "india");
     const created = [];
-    const totalCreated = 1001;
+    const totalCreated = 2001;
 
     for (let i = 0; i < totalCreated; i++) {
       created.push({ id: i.toString(), data: "hello" });
@@ -356,12 +315,14 @@ describe("Melon Fire", () => {
     expect(res.changes.entries.deleted.length).toBe(1);
     expect(res.changes.entries.updated.length).toBe(0);
 
-    // Now check that firestore doesn't have 218 anymore
-    const delSnap = await getDoc(doc(collection(batches.docs[0].ref, "entries"), "218"));
-    expect(delSnap.exists()).toBe(false);
+    // The batch still has its copy of 218
+    const delSnap = await getDoc(
+      doc(collection(batches.docs[0].ref, "entries"), "218"),
+    );
+    expect(delSnap.exists()).toBe(true);
 
-    // Finally verify that a pull from the beginning of time won't even show
-    // 218 ever existed.
+    // Finally verify that a pull from the beginning of time doesn't bring
+    // 218 back.
     const fullPull = await pullChanges(["entries"], profile, {
       lastPulledAt: null,
     });

@@ -15,11 +15,23 @@ import * as melonFire4 from "melon-fire-4.0.3";
 import * as os from "os";
 import * as path from "path";
 import * as currentSource from "../index";
+import type { PushLimits } from "../src/push";
 
 // It logs every database that's set up. Warnings and errors still show.
 logger.log = () => undefined;
 
-type Sync = (database: Database, baseDoc: any) => Promise<unknown>;
+export type Sync = (database: Database, baseDoc: any) => Promise<unknown>;
+
+/** syncMelonFire() with some of the limits lowered. */
+export const syncWith =
+  (limits: Partial<PushLimits>) =>
+  (database: Database, baseDoc: any, options: currentSource.SyncOptions = {}) =>
+    currentSource.exportsForTesting.syncWithLimits(
+      database,
+      baseDoc,
+      options,
+      limits,
+    );
 
 /** What's in this repo, and the published versions it shares backups with. */
 export const SYNC_VERSIONS: Array<[name: string, sync: Sync]> = [
@@ -121,6 +133,7 @@ export async function createEntries(
   database: Database,
   ids: string[],
   list = listId(0),
+  note: string | null = null,
 ) {
   await database.write(() =>
     database.batch(
@@ -130,6 +143,7 @@ export async function createEntries(
           entry._setRaw("list_id", list);
           entry._setRaw("title", `Entry ${id}`);
           entry._setRaw("position", i / 7);
+          entry._setRaw("note", note);
         }),
       ),
     ),
@@ -148,10 +162,14 @@ export async function setPosition(
 }
 
 /** Marks them as deleted: the next backup sends that. */
-export async function deleteEntries(database: Database, ids: string[]) {
-  const doomed = await Promise.all(
-    ids.map(id => database.get<Entry>(ENTRIES).find(id)),
-  );
+export const deleteEntries = (database: Database, ids: string[]) =>
+  deleteRows(database, ENTRIES, ids);
+
+export const deleteLists = (database: Database, ids: string[]) =>
+  deleteRows(database, LISTS, ids);
+
+async function deleteRows(database: Database, table: string, ids: string[]) {
+  const doomed = await Promise.all(ids.map(id => database.get(table).find(id)));
   await database.write(() =>
     database.batch(doomed.map(entry => entry.prepareMarkAsDeleted())),
   );
@@ -346,4 +364,22 @@ export async function countReads(work: () => Promise<unknown>) {
   await work();
   jest.restoreAllMocks();
   return reads;
+}
+
+/**
+ * Calls `hook` in place of every transaction of a client, with 1 for the first
+ * one and a function that runs it. Ends with jest.restoreAllMocks().
+ */
+export function aroundEachTransaction(
+  { firestore: client }: any,
+  hook: (n: number, run: () => Promise<unknown>) => unknown,
+) {
+  const runTransaction = client.runTransaction;
+  let transactions = 0;
+
+  return jest
+    .spyOn(client, "runTransaction")
+    .mockImplementation(async (...args: any[]) =>
+      hook(++transactions, () => runTransaction(...args)),
+    );
 }

@@ -10,7 +10,7 @@ import {
   query,
   where,
 } from "@react-native-firebase/firestore";
-import { ServerBehindError } from "./errors";
+import { BackupDamagedError, ServerBehindError } from "./errors";
 import {
   BATCH_COLLECTION,
   ChangeRecordWithWatermelonInternals,
@@ -189,9 +189,7 @@ async function readBatch(
   // It's published together with its token, so this backup is damaged. Going on
   // would skip the batch's deletions for good.
   if (!batchSnap.exists()) {
-    throw Error(
-      `The backup is damaged: revision ${revision} is in batch ${token}, which doesn't exist`,
-    );
+    throw new BackupDamagedError(revision, token);
   }
   keepDeletions(latest, revision, (batchSnap.data() as MelonBatchDoc).deletes);
 }

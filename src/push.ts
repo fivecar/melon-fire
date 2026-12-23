@@ -1,202 +1,371 @@
 import { DirtyRaw } from "@nozbe/watermelondb";
-import { SyncDatabaseChangeSet, SyncPushArgs } from "@nozbe/watermelondb/sync";
+import {
+  SyncDatabaseChangeSet,
+  SyncPushArgs,
+  SyncRejectedIds,
+} from "@nozbe/watermelondb/sync";
 import {
   collection,
   doc,
-  DocumentData,
   DocumentReference,
-  DocumentSnapshot,
-  getDoc,
-  getDocs,
   runTransaction,
-  writeBatch,
-  WriteBatch,
+  Transaction,
 } from "@react-native-firebase/firestore";
+import { RevisionMovedError } from "./errors";
 import {
   BATCH_COLLECTION,
-  ChangeRecord,
-  ChangeRecordWithWatermelonInternals,
   DELETE_COLLECTION,
   DeleteRecord,
+  documentBytes,
   MelonBatchDoc,
   MelonFireBaseDoc,
-  removeWatermelonInternals,
+  ServerState,
   serverStateFrom,
+  stringBytes,
   TableDeletes,
+  toStoredRow,
 } from "./format";
 
-interface DeleteRef {
-  ref: DocumentReference;
-  id: string;
+export interface PushAttempt {
+  path: "transaction" | "staged";
+  rows: number; // Deletions included
+  bytes: number; // Estimated
 }
 
-interface AllDeleteRefs {
-  [tableName: string]: DeleteRef[];
+export interface SyncOptions {
+  /**
+   * Asked right before every upload: on the first try, on the second, and when a
+   * refused transaction falls back to staging. Return false to put the upload
+   * off: nothing is sent, the rows stay unsent, the pull that came before is
+   * kept, and syncMelonFire resolves.
+   */
+  shouldPush?: (push: PushAttempt) => boolean | Promise<boolean>;
+  /**
+   * Staged uploads only, after each group of rows. When stagedRows equals
+   * totalRows, they're about to be published. Deletions don't count here: they
+   * are sent when publishing.
+   */
+  onStaged?: (stagedRows: number, totalRows: number) => void;
+  /** Tables whose deletions go first when one push can't hold all of them. */
+  deletionOrder?: string[];
 }
 
-const MAX_TRANSACTION_WRITES = 500; // From firebase docs
+export interface PushSummary {
+  path: "none" | "transaction" | "staged"; // none: there was nothing to send
+  deferred: boolean; // shouldPush said no
+  rows: number; // Deletions included
+  bytes: number; // Estimated
+  revision?: number; // Set if pushed
+  deletionsLeft: number; // Didn't fit, go with the next push
+}
+
+export interface PushLimits {
+  transactionRows: number; // Deletions included
+  transactionBytes: number;
+  stagingGroupRows: number;
+  stagingGroupBytes: number;
+  deletionsDocBytes: number;
+  deletionsDocIds: number;
+}
+
+const KIB = 1024;
+const MIB = 1024 * KIB;
+
+// Firestore refuses requests above 10 MiB, and also those with too many index
+// entries: of rows with about 20 fields of 4 KiB in total, 2,350 (9.1 MiB) went
+// and 2,500 (9.6 MiB) didn't. With hardly any text, 2,700 rows went and 3,000
+// (2.3 MiB) didn't.
+const MAX_TRANSACTION_ROWS = 2000;
+const MAX_TRANSACTION_BYTES = 8 * MIB;
+
+// The server takes about 5 ms per row, whether rows come in groups of 250 or
+// 2,000, and several groups at once aren't faster. So groups are small enough
+// that little is lost when one has to be sent again.
+const STAGING_GROUP_ROWS = 500;
+const STAGING_GROUP_BYTES = 2 * MIB;
+
+// Documents can have 1 MiB. A list of 8,500 ids of 120 characters (1,004 KiB)
+// went, 8,900 didn't.
+const MAX_DELETIONS_DOC_BYTES = 900 * KIB;
+
+// Documents can also have 40,000 index entries (from Firebase's docs), and every
+// id in a list is one. Ids shorter than about 30 characters get there first.
+const MAX_DELETIONS_DOC_IDS = 30000;
+
+// Any write to the profile document, which may hold the app's own fields too,
+// makes the SDK send the whole transaction again. For a large one, staging is
+// the better way out, because it only publishes in a transaction on the profile.
+// Small ones keep the SDK's default of 5 attempts.
+const LARGE_TRANSACTION_ATTEMPTS = 2;
+
+// Everything is uploaded by then, so it's worth more than one try. Each has the
+// SDK's own attempts on top.
+const PUBLISH_ATTEMPTS = 3;
+
+const DEFAULT_LIMITS: PushLimits = {
+  transactionRows: MAX_TRANSACTION_ROWS,
+  transactionBytes: MAX_TRANSACTION_BYTES,
+  stagingGroupRows: STAGING_GROUP_ROWS,
+  stagingGroupBytes: STAGING_GROUP_BYTES,
+  deletionsDocBytes: MAX_DELETIONS_DOC_BYTES,
+  deletionsDocIds: MAX_DELETIONS_DOC_IDS,
+};
+
+// How a transaction fails that staging can still get through
+const REFUSAL_CODES = [
+  "firestore/invalid-argument", // Too big
+  "firestore/resource-exhausted", // Too big
+  "firestore/aborted", // Lost every attempt to other writes on the profile
+  "firestore/failed-precondition", // The same
+  "firestore/deadline-exceeded",
+];
+
+/** Thrown to stop synchronize() before it marks anything as synced. */
+export class PushDeferred extends Error {
+  readonly name = "MelonFirePushDeferred";
+
+  constructor(readonly summary: PushSummary) {
+    super("shouldPush put the upload off");
+  }
+}
+
+interface PushResult {
+  summary: PushSummary;
+  rejectedIds: SyncRejectedIds; // Not sent: they have to stay unsynced
+}
+
+/** A changed row as WatermelonDB passed it. It must not be changed. */
+interface RowToPush {
+  table: string;
+  row: Readonly<DirtyRaw>;
+  bytes: number;
+}
+
+/** The deletions that go into one document. */
+interface DeletionList {
+  deletes: TableDeletes;
+  count: number;
+  bytes: number;
+}
+
+interface Upload {
+  path: "transaction" | "staged";
+  baseDoc: DocumentReference;
+  revision: number;
+  rows: RowToPush[];
+  deletions: DeletionList[];
+  leftOver: DeletionList[]; // Deletions that this push can't hold
+}
 
 /*
 The trick here is atomicity. You want to make sure the backup moves forward one
 entire quanta at a time -- you don't want just some changes with the new
-timestamp: you want either all changes from a timestamp, or none of them.
+revision: you want either all changes from a revision, or none of them.
 
-But the problem is that Firestore transactions can at most have 500 writes. If
-you have more than 500 changes that need to be atomic, you'll need something
-else to guarantee that. We prefer pushAllChanges when things fit into one
-transaction, since its saves space; but we pushBatchedChanges otherwise, to
-preserve atomicity.
+A Firestore transaction guarantees that, but it can hold only so much: requests
+are limited to about 10 MiB, and to a number of index entries that a few thousand
+rows reach (there's no limit of 500 writes anymore). Nor is there a way to know
+for sure beforehand. So what surely fits goes into one transaction, since that
+saves space; anything else, and what Firestore refuses, is staged first and then
+published at once, to preserve atomicity.
+
+Either way, the revision is the one that the pull right before has returned, and
+a transaction checks that it's still the next one. If another device pushed
+meanwhile, pushing would hide its changes or ours.
+
+Old copies of deleted or changed rows stay where they are, in baseDoc's
+collections or in earlier batches. Readers take the latest change of each row, so
+a deletion that's listed is enough. Finding all the copies would take a look-up
+per row and batch, and deleting them could make a push too big.
+
+WatermelonDB later compares the rows it passed in with the database, to mark only
+those as synced that haven't changed meanwhile. So they're copied before anything
+is taken out of them, or none would ever be marked.
 */
 export async function pushChanges(
   baseDoc: DocumentReference,
-  params: SyncPushArgs,
-): Promise<"transaction" | "staged"> {
-  const delRefs = await findDeleteRefs(baseDoc, params);
-  let delChanges = 0;
+  { changes, lastPulledAt }: SyncPushArgs,
+  options: SyncOptions = {},
+  customLimits: Partial<PushLimits> = {}, // For tests
+): Promise<PushResult> {
+  const limits = { ...DEFAULT_LIMITS, ...customLimits };
+  const deletions = listDeletions(changes, options.deletionOrder, limits);
+  const upload: Upload = {
+    path: "transaction",
+    baseDoc,
+    revision: lastPulledAt,
+    rows: listRows(baseDoc, changes),
+    deletions,
+    leftOver: [],
+  };
 
-  Object.keys(delRefs).forEach(table => (delChanges += delRefs[table].length));
-
-  if (countChanges(params.changes, delChanges) < MAX_TRANSACTION_WRITES) {
-    await pushAllChanges(baseDoc, params, delRefs);
-    return "transaction";
-  } else {
-    await pushBatchedChanges(baseDoc, params, delRefs);
-    return "staged";
-  }
-}
-
-/**
- * returns refs with url-encoded ids!
- */
-async function findDeleteRefs(
-  baseDoc: DocumentReference,
-  params: SyncPushArgs,
-): Promise<AllDeleteRefs> {
-  const delRefs: AllDeleteRefs = {};
-
-  for (const table of Object.keys(params.changes)) {
-    const deletedIds = params.changes[table].deleted;
-    const baseSnaps = await Promise.all(
-      deletedIds.map(id => getDoc(doc(collection(baseDoc, table), encodeURIComponent(id)))),
-    );
-    const baseExists = baseSnaps.filter(snap => snap.exists());
-
-    if (baseExists.length > 0) {
-      delRefs[table] = baseExists.map(snap => ({
-        ref: snap.ref,
-        id: encodeURIComponent(snap.data().id),
-      }));
-    }
-
-    // We need to search through all past batches, even though we know
-    // params.lastPulledAt, because the record could have been created from
-    // anytime back. This isn't awesome.
-    const batchSnaps = await getDocs(collection(baseDoc, BATCH_COLLECTION));
-
-    // Next, check for deleted rows in all relevant batches. Remember that the
-    // same row can occur in multiple batches (e.g. multiple updates).
-    const delInBatchPromises: Promise<
-      DocumentSnapshot<DocumentData>
-    >[] = [];
-    deletedIds.forEach(id =>
-      delInBatchPromises.push(
-        ...batchSnaps.docs.map(batch =>
-          getDoc(doc(collection(batch.ref, table), encodeURIComponent(id))),
-        ),
-      ),
-    );
-    const delInBatchSnaps = await Promise.all(delInBatchPromises);
-    const delInBatchExists = delInBatchSnaps.filter(snap => snap.exists());
-
-    if (delInBatchExists.length > 0) {
-      const refs = delInBatchExists.map(snap => ({
-        ref: snap.ref,
-        id: encodeURIComponent(snap.data().id),
-      }));
-      if (table in delRefs) {
-        delRefs[table].push(...refs);
-      } else {
-        delRefs[table] = refs;
+  if (fitsTransaction(upload, limits)) {
+    await assertShouldPush(upload, options);
+    try {
+      await pushInTransaction(upload, limits);
+      return resultOf(upload);
+    } catch (err) {
+      // If it has landed after all, publishing finds that the revision moved.
+      if (!REFUSAL_CODES.includes(err?.code)) {
+        throw err;
       }
     }
   }
 
-  return delRefs;
+  // A batch has a single list of deletions. The rest goes with the next push.
+  const staged: Upload = {
+    ...upload,
+    path: "staged",
+    deletions: deletions.slice(0, 1),
+    leftOver: deletions.slice(1),
+  };
+  await assertShouldPush(staged, options);
+  await pushStaged(staged, limits, options.onStaged);
+  return resultOf(staged);
 }
 
-/*
-Writes every set/update as a doc, augmenting it with a change marker and
-a revision number so that we can pull them efficiently later.
-Requires that params.changes contains less than MAX_TRANSACTION_WRITES!
- */
-async function pushAllChanges(
+/** Only points to the rows: a second copy of a large library may not fit. */
+function listRows(
   baseDoc: DocumentReference,
-  params: SyncPushArgs,
-  delRefs: AllDeleteRefs,
-): Promise<void> {
-  const { lastPulledAt, changes } = params;
+  changes: SyncDatabaseChangeSet,
+): RowToPush[] {
+  const rows: RowToPush[] = [];
 
-  return await runTransaction(baseDoc.firestore, async trans => {
-    const baseSnap = await trans.get(baseDoc);
-    const { nextRevision: revision } = serverStateFrom(baseSnap);
-    const tableDeletes: TableDeletes = {};
+  Object.keys(changes).forEach(table => {
+    const { created, updated } = changes[table];
 
-    if (revision !== lastPulledAt) {
-      throw Error(
-        `Local DB out of sync. Last pulled changes up to ${
-          lastPulledAt - 1
-        }, but now attempting to push revision ${revision}`,
-      );
-    }
-
-    Object.keys(changes).forEach(table => {
-      function storeRawInTrans(raw: DirtyRaw) {
-        const rawRec: ChangeRecordWithWatermelonInternals = {
-          ...(raw as ChangeRecordWithWatermelonInternals),
-          melonFireRevision: revision,
-        };
-        const rec = removeWatermelonInternals(rawRec);
-
-        // This is a set, not an update, for reasons outlined in
-        // pushBatchedChanges. TL;DR is that you can't be guaranteed any
-        // particular row/doc exists; they might be sequestered in a tokened
-        // batch.
-        trans.set(
-          doc(collection(baseDoc, table), encodeURIComponent(rec.id)),
-          rec,
-        );
-      }
-
-      changes[table].created.forEach(storeRawInTrans);
-      changes[table].updated.forEach(storeRawInTrans);
-
-      if (table in delRefs) {
-        // delRef ids are already url-encoded
-        tableDeletes[table] = delRefs[table].map(ref => ref.id);
-        delRefs[table].forEach(delRef => {
-          trans.delete(delRef.ref);
-        });
-      }
-    });
-
-    if (Object.keys(tableDeletes).length) {
-      const record: DeleteRecord = {
-        revision,
-        deletes: tableDeletes,
-      };
-      trans.set(doc(collection(baseDoc, DELETE_COLLECTION)), record);
-    }
-
-    const updatedBase: Omit<MelonFireBaseDoc, "melonBatchTokens"> = {
-      melonLatestRevision: revision,
-      melonLatestDate: new Date().toISOString(),
-    };
-
-    // This is why you need less than MAX_TRANSACTION_WRITES of changes: you
-    // need this one more write in order to update the baseDoc. Merging to not
-    // overwrite any batch tokens.
-    trans.set(baseDoc, updatedBase, { merge: true });
+    [created, updated].forEach(raws =>
+      raws.forEach(row => {
+        const path = `${baseDoc.path}/${table}/${encodeURIComponent(row.id)}`;
+        const bytes = documentBytes(path, toStoredRow(row, 0));
+        rows.push({ table, row, bytes });
+      }),
+    );
   });
+  return rows;
+}
+
+/** Fills one document after the other, in the order given. */
+function listDeletions(
+  changes: SyncDatabaseChangeSet,
+  deletionOrder: string[] = [],
+  { deletionsDocBytes, deletionsDocIds }: PushLimits,
+): DeletionList[] {
+  const lists: DeletionList[] = [];
+  const tables = new Set(deletionOrder.concat(Object.keys(changes)));
+
+  tables.forEach(table =>
+    changes[table]?.deleted.forEach(rawId => {
+      const id = encodeURIComponent(rawId);
+      const bytes = stringBytes(id);
+      let list = lists[lists.length - 1];
+
+      if (
+        !list ||
+        list.count >= deletionsDocIds ||
+        list.bytes + bytes > deletionsDocBytes
+      ) {
+        list = {
+          deletes: {},
+          count: 0,
+          bytes: documentBytes(DELETE_COLLECTION, {
+            revision: 0,
+            deletes: null,
+          }),
+        };
+        lists.push(list);
+      }
+      if (!list.deletes[table]) {
+        list.deletes[table] = [];
+        list.bytes += stringBytes(table);
+      }
+      list.deletes[table].push(id);
+      list.count++;
+      list.bytes += bytes;
+    }),
+  );
+  return lists;
+}
+
+const sum = (numbers: number[]) =>
+  numbers.reduce((total, number) => total + number, 0);
+
+const countDeletions = (lists: DeletionList[]) =>
+  sum(lists.map(({ count }) => count));
+
+const countBytes = (parts: Array<{ bytes: number }>) =>
+  sum(parts.map(({ bytes }) => bytes));
+
+const attemptOf = ({ path, rows, deletions }: Upload): PushAttempt => ({
+  path,
+  rows: rows.length + countDeletions(deletions),
+  bytes: countBytes(rows) + countBytes(deletions),
+});
+
+const summaryOf = (upload: Upload) => ({
+  ...attemptOf(upload),
+  deletionsLeft: countDeletions(upload.leftOver),
+});
+
+function resultOf(upload: Upload): PushResult {
+  const rejectedIds: SyncRejectedIds = {};
+
+  upload.leftOver.forEach(({ deletes }) =>
+    Object.keys(deletes).forEach(table => {
+      rejectedIds[table] = (rejectedIds[table] ?? []).concat(
+        deletes[table].map(decodeURIComponent),
+      );
+    }),
+  );
+  return {
+    summary: {
+      ...summaryOf(upload),
+      deferred: false,
+      revision: upload.revision,
+    },
+    rejectedIds,
+  };
+}
+
+async function assertShouldPush(upload: Upload, { shouldPush }: SyncOptions) {
+  if (shouldPush && !(await shouldPush(attemptOf(upload)))) {
+    throw new PushDeferred({ ...summaryOf(upload), deferred: true });
+  }
+}
+
+function fitsTransaction(upload: Upload, limits: PushLimits) {
+  const { rows, bytes } = attemptOf(upload);
+  return rows <= limits.transactionRows && bytes <= limits.transactionBytes;
+}
+
+/** Requires that the upload fits, see fitsTransaction(). */
+async function pushInTransaction(
+  { baseDoc, revision, rows, deletions }: Upload,
+  { stagingGroupRows, stagingGroupBytes }: PushLimits,
+) {
+  const isLarge =
+    rows.length > stagingGroupRows || countBytes(rows) > stagingGroupBytes;
+
+  await runTransaction(
+    baseDoc.firestore,
+    async trans => {
+      assertNotMoved(await getServerState(trans, baseDoc), revision);
+
+      setRows(trans, baseDoc, revision, rows);
+      deletions.forEach(({ deletes }) => {
+        const record: DeleteRecord = { revision, deletes };
+        trans.set(doc(collection(baseDoc, DELETE_COLLECTION)), record);
+      });
+
+      const updatedBase: Omit<MelonFireBaseDoc, "melonBatchTokens"> = {
+        melonLatestRevision: revision,
+        melonLatestDate: new Date().toISOString(),
+      };
+      // Merging to not overwrite any batch tokens.
+      trans.set(baseDoc, updatedBase, { merge: true });
+    },
+    isLarge ? { maxAttempts: LARGE_TRANSACTION_ATTEMPTS } : undefined,
+  );
 }
 
 /*
@@ -216,255 +385,125 @@ we succeed with 100% of our doc/row writes, at which point we populate the
 There are two consequences to this approach:
 
 1. Changed rows in the DB are duplicated for every create/update that happens
-in a batch larger than 500 writes. Instead of just overwriting exitsing rows,
-we need to instead copy them into a melonBatch doc. Without larger transactions,
-I do not believe there is an alternative to this (that doesn't involve
-wholesale copying of the entire database into atomically-switchable a/b
-copies).
+in a staged push. Instead of just overwriting existing rows, we need to instead
+copy them into a melonBatch doc. Without larger transactions, I do not believe
+there is an alternative to this (that doesn't involve wholesale copying of the
+entire database into atomically-switchable a/b copies).
 2. It complicates pullChanges, which must now merge these batches intelligently.
+
+If we fail, what we've staged stays. All we know then is that we got no answer:
+the batch may have been published, and cleaning up would delete a live one.
 */
-async function pushBatchedChanges(
-  baseDoc: DocumentReference,
-  params: SyncPushArgs,
-  delRefs: AllDeleteRefs,
-): Promise<void> {
-  const { lastPulledAt, changes } = params;
+async function pushStaged(
+  { baseDoc, revision, rows, deletions }: Upload,
+  limits: PushLimits,
+  onStaged?: SyncOptions["onStaged"],
+) {
   const batchDoc = doc(collection(baseDoc, BATCH_COLLECTION));
-  const baseSnap = await getDoc(baseDoc);
-  const { nextRevision: revision, batchTokens } = serverStateFrom(baseSnap);
+  let stagedRows = 0;
 
-  let batch = new BatchWriter(batchDoc, revision);
-  const deletes: TableDeletes = {};
-
-  if (revision !== lastPulledAt) {
-    throw Error(
-      `Local DB out of sync. Last pulled changes up to ${
-        lastPulledAt - 1
-      }, but now attempting to push revision ${revision}`,
+  for (const group of groupRows(rows, limits)) {
+    // Nothing is read, but a writeBatch would wait for a connection forever,
+    // and a transaction fails.
+    await runTransaction(baseDoc.firestore, async trans =>
+      setRows(trans, batchDoc, revision, group),
     );
+    stagedRows += group.length;
+    onStaged?.(stagedRows, rows.length);
   }
 
-  // This is deliberately written to serially await through these iterables
-  // so that BatchWriter can actually work reliably.
-  for (const table of Object.keys(changes)) {
-    for (const raw of Object.values(changes[table].created)) {
-      await batch.created(
-        table,
-        removeWatermelonInternals(raw as ChangeRecordWithWatermelonInternals),
-      );
-    }
+  await publish(baseDoc, batchDoc, revision, deletions[0]?.deletes ?? {});
+}
 
-    for (const raw of Object.values(changes[table].updated)) {
-      await batch.updated(
-        table,
-        removeWatermelonInternals(raw as ChangeRecordWithWatermelonInternals),
-      );
-    }
+function groupRows(
+  rows: RowToPush[],
+  { stagingGroupRows, stagingGroupBytes }: PushLimits,
+): RowToPush[][] {
+  const groups: RowToPush[][] = [];
+  let group: RowToPush[];
+  let groupBytes = 0;
 
-    if (table in delRefs) {
-      // Note that delRef ids are already url-encoded
-      deletes[table] = delRefs[table].map(ref => ref.id);
-      await batch.deleted(delRefs[table].map(dr => dr.ref));
-    }
-  }
-
-  await batch.flush();
-
-  // If we haven't thrown by now, we're 100% successful writing all rows. Now
-  // we attempt an atomic write that will integrate us into the main backup.
-  try {
-    await runTransaction(baseDoc.firestore, async trans => {
-      const date = new Date().toISOString();
-      const baseUpdate: Omit<MelonFireBaseDoc, "melonDeletes"> = {
-        melonBatchTokens: {
-          ...batchTokens,
-          [revision]: batchDoc.id,
-        },
-        melonLatestDate: date,
-        melonLatestRevision: revision,
-      };
-      const root: MelonBatchDoc = {
-        melonLatestRevision: revision,
-        melonLatestDate: date,
-        deletes,
-      };
-
-      if (revision !== lastPulledAt) {
-        throw Error(
-          `Local DB out of sync. Last pulled changes up to ${
-            lastPulledAt - 1
-          }, but now attempting to push revision ${revision}`,
-        );
-      }
-
-      trans.set(batchDoc, root);
-
-      // We merge when writing baseDoc so that we don't overwrite other things.
-      trans.set(baseDoc, baseUpdate, { merge: true });
-    });
-  } catch (err) {
-    // If we fail to atomically integrate, attempt to roll back our changes.
-    const rollbackRefs = [];
-
-    for (const table of Object.keys(changes)) {
-      const writtenDocs = await getDocs(collection(batchDoc, table));
-
-      rollbackRefs.push(writtenDocs.docs.map(snap => snap.ref));
-    }
-    for (
-      let iBlock = 0;
-      iBlock < rollbackRefs.length / MAX_TRANSACTION_WRITES + 1;
-      iBlock++
+  rows.forEach(row => {
+    if (
+      !group ||
+      group.length >= stagingGroupRows ||
+      groupBytes + row.bytes > stagingGroupBytes
     ) {
-      const block = rollbackRefs.slice(
-        iBlock * MAX_TRANSACTION_WRITES,
-        (iBlock + 1) * MAX_TRANSACTION_WRITES,
-      );
-      const batch = writeBatch(baseDoc.firestore);
-
-      for (const ref of block) {
-        batch.delete(ref);
-      }
-      await batch.commit();
+      group = [];
+      groupBytes = 0;
+      groups.push(group);
     }
-
-    // Now rethrow so that synchronize know we failed, and will reattempt.
-    throw err;
-  }
-}
-
-export function countChanges(
-  changes: SyncDatabaseChangeSet,
-  deleteCount: number,
-): number {
-  // You can't just assume changes[table].deleted.length is the number of
-  // deletes, because it's possible that a row occurs in multiple batches and
-  // thus requires multiple deletes. Use the result findDeleteRefs instead.
-  const tableCounts = Object.keys(changes).map(table => {
-    return changes[table].created.length + changes[table].updated.length;
+    group.push(row);
+    groupBytes += row.bytes;
   });
-
-  // If we have any deletions at all, we need to account for the extra
-  // DeleteRecord doc that we'll write. So we +1 when we have any deletions.
-  return (
-    tableCounts.reduce((prev, cur) => prev + cur, 0) +
-    (deleteCount > 0 ? deleteCount + 1 : 0)
-  );
+  return groups;
 }
 
-// Collects writes until the batch count is hit, at which point it commits
-// the batch and begins collecting more. Note that deletions are complicated --
-// since the existence of the doc can't be guaranteed within the batch itself,
-// deletions need to be explicitly tracked and later reconciled during
-// pullChanges.
-//
-// Usage: You create one of these, call a bunch of set/delete, and then flush()
-// when you're done. You must flush, because there might be an unwritten partial
-// batch.
-class BatchWriter {
-  private batch: WriteBatch;
-  private count: number;
-  private doc: DocumentReference;
-  private revision: number;
+/** Integrates a batch that's completely written into the main backup. */
+async function publish(
+  baseDoc: DocumentReference,
+  batchDoc: DocumentReference,
+  revision: number,
+  deletes: TableDeletes,
+) {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return await runTransaction(baseDoc.firestore, async trans => {
+        const server = await getServerState(trans, baseDoc);
 
-  constructor(doc: DocumentReference, revision: number) {
-    this.doc = doc;
-    this.batch = writeBatch(this.doc.firestore);
-    this.count = 0;
-    this.revision = revision;
-  }
-
-  private async flushBatch() {
-    await this.batch.commit();
-    this.batch = writeBatch(this.doc.firestore);
-    this.count = 0;
-  }
-
-  private async bumpCount() {
-    this.count++;
-    if (this.count === MAX_TRANSACTION_WRITES) {
-      return await this.flushBatch();
-    }
-  }
-
-  public async flush() {
-    await this.flushBatch();
-    return this;
-  }
-
-  public async created(table: string, rec: ChangeRecord) {
-    await this.write(table, rec);
-    return this;
-  }
-
-  public async updated(table: string, rec: ChangeRecord) {
-    await this.write(table, rec);
-    return this;
-  }
-
-  public async deleted(refs: DocumentReference[]) {
-    const headCount = Math.min(
-      refs.length,
-      MAX_TRANSACTION_WRITES - this.count,
-    );
-
-    // Fill the rest of the batch and flush
-    refs.slice(0, headCount).forEach(ref => this.batch.delete(ref));
-    this.count += headCount;
-
-    const restRefs = refs.slice(headCount);
-
-    if (this.count === MAX_TRANSACTION_WRITES) {
-      await this.flushBatch();
-
-      // Now do whole blocks at a time, including the final partial block
-      for (
-        let iBlock = 0;
-        iBlock < restRefs.length / MAX_TRANSACTION_WRITES + 1;
-        iBlock++
-      ) {
-        const block = restRefs.slice(
-          iBlock * MAX_TRANSACTION_WRITES,
-          (iBlock + 1) * MAX_TRANSACTION_WRITES,
-        );
-
-        for (const ref of block) {
-          this.batch.delete(ref);
+        // An earlier attempt has landed, and only its answer was lost
+        if (server.batchTokens[revision] === batchDoc.id) {
+          return;
         }
-        this.count += block.length;
+        assertNotMoved(server, revision);
 
-        // The final block might be partial, in which case don't flush yet
-        if (this.count === MAX_TRANSACTION_WRITES) {
-          this.flushBatch();
-        }
+        const root: MelonBatchDoc = {
+          melonLatestRevision: revision,
+          melonLatestDate: new Date().toISOString(),
+          deletes,
+        };
+        const updatedBase: MelonFireBaseDoc = {
+          melonLatestRevision: root.melonLatestRevision,
+          melonLatestDate: root.melonLatestDate,
+          melonBatchTokens: { ...server.batchTokens, [revision]: batchDoc.id },
+        };
+        trans.set(batchDoc, root);
+        // We merge when writing baseDoc so that we don't overwrite other things.
+        trans.set(baseDoc, updatedBase, { merge: true });
+      });
+    } catch (err) {
+      if (err instanceof RevisionMovedError || attempt >= PUBLISH_ATTEMPTS) {
+        throw err;
       }
     }
-
-    return this;
   }
+}
 
-  /**
-   * By the time you call this, you should be sure that
-   * removeWatermelonInternals has already been called so that the record
-   * doesn't contain those internals.
-   */
-  private async write(table: string, rec: ChangeRecord) {
-    const ref = doc(collection(this.doc, table), encodeURIComponent(rec.id));
-    const data: ChangeRecord = {
-      ...rec,
-      melonFireRevision: this.revision,
-    };
+const getServerState = async (trans: Transaction, baseDoc: DocumentReference) =>
+  serverStateFrom(await trans.get(baseDoc));
 
+function assertNotMoved({ nextRevision }: ServerState, revision: number) {
+  if (nextRevision !== revision) {
+    throw new RevisionMovedError(revision, nextRevision);
+  }
+}
+
+/** `root` is the baseDoc or a batchDoc. */
+function setRows(
+  trans: Transaction,
+  root: DocumentReference,
+  revision: number,
+  rows: RowToPush[],
+) {
+  rows.forEach(({ table, row }) => {
     // Ok - this needs to be explained a bit. We "set" instead of "update" (even
     // for update changes) because this row is written in a collection where the
-    // record might not exist (because we're not overwriting the main table).
-    // For instance, a previous pushChanges might have created the row, but this
-    // separate pushChanges is updating it. So we always "set", even during an
-    // update. This will continue to work as long as WatermelonDB sends complete
-    // rows for each update.
-    this.batch.set(ref, data);
-    await this.bumpCount();
-
-    return this;
-  }
+    // record might not exist: it might be in an earlier batch, or this one is new.
+    // This will continue to work as long as WatermelonDB sends complete rows for
+    // each update.
+    trans.set(
+      doc(collection(root, table), encodeURIComponent(row.id)),
+      toStoredRow(row, revision),
+    );
+  });
 }

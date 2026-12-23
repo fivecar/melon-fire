@@ -3,6 +3,7 @@ import {
   SyncDatabaseChangeSet,
   synchronize,
   SyncPushArgs,
+  SyncPushResult,
 } from "@nozbe/watermelondb/sync";
 import { DocumentReference } from "@react-native-firebase/firestore";
 import { ServerBehindError } from "./src/errors";
@@ -12,47 +13,27 @@ import {
   getLastPushedRevision,
   markFullReadCompleted,
   selectMissing,
+  setLastPushedRevision,
   TableRows,
   withApplyHooks,
 } from "./src/localState";
 import { pullChanges, SavedState } from "./src/pull";
-import { countChanges, pushChanges } from "./src/push";
+import {
+  pushChanges,
+  PushDeferred,
+  PushLimits,
+  PushSummary,
+  SyncOptions,
+} from "./src/push";
 
-export { RevisionMovedError, ServerBehindError } from "./src/errors";
+export {
+  BackupDamagedError,
+  RevisionMovedError,
+  ServerBehindError,
+} from "./src/errors";
 export { getReadState } from "./src/localState";
 export type { ReadState, TableRows } from "./src/localState";
-
-export interface PushAttempt {
-  path: "transaction" | "staged";
-  rows: number; // Deletions included
-  bytes: number; // Estimated
-}
-
-export interface SyncOptions {
-  /**
-   * Asked right before every upload: on the first try, on the second, and when a
-   * refused transaction falls back to staging. Return false to put the upload
-   * off: nothing is sent, the rows stay unsent, the pull that came before is
-   * kept, and syncMelonFire resolves.
-   */
-  shouldPush?: (push: PushAttempt) => boolean | Promise<boolean>;
-  /**
-   * Staged uploads only, after each group of rows. When stagedRows equals
-   * totalRows, they're about to be published.
-   */
-  onStaged?: (stagedRows: number, totalRows: number) => void;
-  /** Tables whose deletions go first when one push can't hold all of them. */
-  deletionOrder?: string[];
-}
-
-export interface PushSummary {
-  path: "none" | "transaction" | "staged"; // none: there was nothing to send
-  deferred: boolean; // shouldPush said no
-  rows: number; // Deletions included
-  bytes: number; // Estimated
-  revision?: number; // Set if pushed
-  deletionsLeft: number; // Didn't fit, go with the next push
-}
+export type { PushAttempt, PushSummary, SyncOptions } from "./src/push";
 
 export interface SyncSummary {
   fullRead: boolean; // Everything from the first revision on was read
@@ -85,10 +66,17 @@ interface PullToApply {
 }
 
 /** Pulls, then pushes. Throws what the second try threw. */
-export async function syncMelonFire(
+export const syncMelonFire = (
   database: Database,
   baseDoc: DocumentReference,
   options: SyncOptions = {},
+): Promise<SyncSummary> => syncWithLimits(database, baseDoc, options);
+
+async function syncWithLimits(
+  database: Database,
+  baseDoc: DocumentReference,
+  options: SyncOptions,
+  limits?: Partial<PushLimits>, // For tests
 ): Promise<SyncSummary> {
   // Both tries add to it: if only the first one's push failed, what it had
   // pulled is in the database.
@@ -107,13 +95,13 @@ export async function syncMelonFire(
   // WatermelonDB docs say to attempt sync twice, because a failure the first
   // time can be resolved by re-pulling and reattempting again.
   try {
-    await sync(database, baseDoc, options, summary);
+    await sync(database, baseDoc, options, limits, summary);
   } catch (err) {
     if (err instanceof ServerBehindError) {
       throw err;
     }
     // Deliberately not catch errors on this one so that caller can know.
-    await sync(database, baseDoc, options, summary);
+    await sync(database, baseDoc, options, limits, summary);
     summary.retriedAfter = err;
   }
   return summary;
@@ -158,22 +146,18 @@ export async function restoreMissingRows(
   return summary;
 }
 
-// TODO(step 3): honor the options, and fill in bytes, deferred, deletionsLeft.
 async function sync(
   database: Database,
   baseDoc: DocumentReference,
-  _options: SyncOptions,
+  options: SyncOptions,
+  limits: Partial<PushLimits> | undefined,
   summary: SyncSummary,
 ) {
-  const push = async (params: SyncPushArgs) => {
-    const rows = countSyncChanges(params.changes);
-    const path = await pushChanges(baseDoc, params);
-    summary.push = {
-      ...summary.push,
-      path,
-      rows,
-      revision: params.lastPulledAt,
-    };
+  const push = async (params: SyncPushArgs): Promise<SyncPushResult> => {
+    const pushed = await pushChanges(baseDoc, params, options, limits);
+    await setLastPushedRevision(database, params.lastPulledAt);
+    summary.push = pushed.summary;
+    return { experimentalRejectedIds: pushed.rejectedIds };
   };
 
   await synchronizeOnce(
@@ -197,14 +181,19 @@ async function sync(
       summary.fullRead = summary.fullRead || completesFullRead;
       summary.pulledRows += pulledRows;
     },
-  );
+  ).catch(err => {
+    if (!(err instanceof PushDeferred)) {
+      throw err;
+    }
+    summary.push = err.summary;
+  });
 }
 
 /** WatermelonDB's synchronize() with our own checks when it applies the pull. */
 async function synchronizeOnce(
   database: Database,
   pull: (saved: SavedState) => Promise<PullToApply>,
-  push?: (params: SyncPushArgs) => Promise<void>,
+  push?: (params: SyncPushArgs) => Promise<SyncPushResult>,
   onApplied?: (applied: PullToApply) => void,
 ) {
   let pulled: PullToApply;
@@ -251,5 +240,5 @@ const countSyncChanges = (changes: SyncDatabaseChangeSet) =>
 export const exportsForTesting = {
   pullChanges,
   pushChanges,
-  countChanges,
+  syncWithLimits,
 };
