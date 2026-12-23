@@ -2,12 +2,13 @@
  * For tests that run whole backups: a real WatermelonDB on SQLite, synced
  * through melon-fire to the Firestore emulator.
  */
-import { afterAll } from "@jest/globals";
+import { afterAll, jest } from "@jest/globals";
 import { appSchema, Database, Model, tableSchema } from "@nozbe/watermelondb";
 import SQLiteAdapter from "@nozbe/watermelondb/adapters/sqlite";
 import DatabaseBridge from "@nozbe/watermelondb/adapters/sqlite/sqlite-node/DatabaseBridge";
 import logger from "@nozbe/watermelondb/utils/common/logger";
-import { getFirestore } from "@react-native-firebase/firestore";
+import { getLastPulledAt } from "@nozbe/watermelondb/sync/impl";
+import * as firestore from "@react-native-firebase/firestore";
 import * as fs from "fs";
 import * as melonFire3 from "melon-fire-3.0.1";
 import * as melonFire4 from "melon-fire-4.0.3";
@@ -146,12 +147,23 @@ export async function setPosition(
   );
 }
 
+/** Marks them as deleted: the next backup sends that. */
 export async function deleteEntries(database: Database, ids: string[]) {
   const doomed = await Promise.all(
     ids.map(id => database.get<Entry>(ENTRIES).find(id)),
   );
   await database.write(() =>
     database.batch(doomed.map(entry => entry.prepareMarkAsDeleted())),
+  );
+}
+
+/** Removes rows without a trace, as if they had never been pulled. */
+export async function loseEntries(database: Database, ids: string[]) {
+  const lost = await Promise.all(
+    ids.map(id => database.get<Entry>(ENTRIES).find(id)),
+  );
+  await database.write(() =>
+    database.batch(lost.map(entry => entry.prepareDestroyPermanently())),
   );
 }
 
@@ -183,6 +195,12 @@ export async function unsyncedIds(database: Database): Promise<string[]> {
   return [...(await unsyncedIn(LISTS)), ...(await unsyncedIn(ENTRIES))].sort();
 }
 
+export const entryIdsIn = async (database: Database) =>
+  (await contents(database)).entries.map(entry => entry.id);
+
+/** The revision it pulls from next, or null if it never pulled. */
+export const positionOf = getLastPulledAt;
+
 let profileCount = 0;
 
 /**
@@ -191,7 +209,7 @@ let profileCount = 0;
  */
 export function newProfile(): any {
   return profileFrom(
-    getFirestore(),
+    firestore.getFirestore(),
     `backups/backup-${Date.now()}-${++profileCount}`,
   );
 }
@@ -205,4 +223,127 @@ export async function restore(sync: Sync, profile: any) {
   const database = openDatabase();
   await sync(database, profile);
   return contents(database);
+}
+
+/** An entry as contents() returns it. */
+export const entryRow = (id: string, columns: object = {}) => ({
+  id,
+  list_id: listId(0),
+  title: `Entry ${id}`,
+  position: 0,
+  note: null,
+  ...columns,
+});
+
+interface Revision {
+  entries?: Array<{ id: string }>;
+  lists?: Array<{ id: string }>;
+  deletes?: { [table: string]: string[] }; // Ids, not encoded
+  staged?: boolean;
+}
+
+/** Writes a revision's documents the way every published version does. */
+export async function writeRevision(
+  profile: any,
+  revision: number,
+  { entries = [], lists = [], deletes = {}, staged = false }: Revision,
+) {
+  const write = profile.firestore.batch();
+  const state = {
+    melonLatestRevision: revision,
+    melonLatestDate: new Date().toISOString(),
+  };
+  const encodedDeletes = Object.fromEntries(
+    Object.entries(deletes).map(([table, ids]) => [
+      table,
+      ids.map(encodeURIComponent),
+    ]),
+  );
+  const root = staged ? profile.collection("melonBatches").doc() : profile;
+
+  Object.entries({ entries, lists }).forEach(([table, rows]) =>
+    rows.forEach(row =>
+      write.set(root.collection(table).doc(encodeURIComponent(row.id)), {
+        ...row,
+        melonFireRevision: revision,
+      }),
+    ),
+  );
+  if (staged) {
+    write.set(root, { ...state, deletes: encodedDeletes });
+    write.set(
+      profile,
+      { ...state, melonBatchTokens: { [revision]: root.id } },
+      { merge: true },
+    );
+  } else {
+    if (Object.keys(deletes).length) {
+      write.set(profile.collection("melonDeletes").doc(), {
+        revision,
+        deletes: encodedDeletes,
+      });
+    }
+    write.set(profile, state, { merge: true });
+  }
+  await write.commit();
+}
+
+/** Every document of a backup by path, except those in unpublished batches. */
+export async function serverDocuments(profile: any) {
+  const roots = [
+    profile,
+    ...(await profile.collection("melonBatches").get()).docs.map(
+      (batch: any) => batch.ref,
+    ),
+  ];
+  const documents: { [path: string]: any } = {
+    [profile.path]: (await profile.get()).data(),
+  };
+
+  for (const root of roots) {
+    for (const name of [LISTS, ENTRIES, "melonDeletes", "melonBatches"]) {
+      const { docs } = await root.collection(name).get();
+      docs.forEach((snap: any) => (documents[snap.ref.path] = snap.data()));
+    }
+  }
+  return documents;
+}
+
+const READS = [
+  "getDoc",
+  "getDocs",
+  "getDocFromServer",
+  "getDocsFromServer",
+] as const;
+
+/**
+ * Calls `hook` before every read outside of transactions, with 1 for the first
+ * one. If it returns a function, that's called when the read is over. Ends with
+ * jest.restoreAllMocks().
+ */
+export function beforeEachRead(hook: (n: number) => unknown) {
+  let reads = 0;
+
+  READS.forEach(name => {
+    const read = firestore[name] as (target: any) => Promise<any>;
+    jest.spyOn(firestore as any, name).mockImplementation(async target => {
+      const afterRead = await hook(++reads);
+      try {
+        return await read(target);
+      } finally {
+        if (typeof afterRead === "function") {
+          await afterRead();
+        }
+      }
+    });
+  });
+}
+
+/** How many reads `work` makes. */
+export async function countReads(work: () => Promise<unknown>) {
+  let reads = 0;
+  beforeEachRead(n => (reads = n));
+  await work();
+  jest.restoreAllMocks();
+  return reads;
 }

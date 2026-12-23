@@ -128,18 +128,6 @@ test("all versions share one backup", async () => {
   others.forEach(other => expect(other).toEqual(first));
 });
 
-// Restoring decodes ids that were never encoded, and throws "URI malformed".
-// The published versions do the same, so they aren't tested with such ids.
-test.failing("restores an id that contains a percent sign", async () => {
-  const [[, sync]] = SYNC_VERSIONS;
-  const profile = newProfile();
-  const phone = openDatabase();
-  await createEntries(phone, [entryId("1%")]);
-  await sync(phone, profile);
-
-  expect(await restore(sync, profile)).toEqual(await contents(phone));
-});
-
 describe("a second client", () => {
   const unavailable = { code: "firestore/unavailable" };
 

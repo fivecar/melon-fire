@@ -13,7 +13,7 @@ export type MelonBatchTokens = { [revision: string]: string };
 export interface MelonFireBaseDoc extends MelonFireRoot {
   // For each revision that was a big batch, its firestore docId is mapped in
   // this object. You can then find the batchDoc at baseDoc/melonBatches/[token]
-  melonBatchTokens: MelonBatchTokens;
+  melonBatchTokens?: MelonBatchTokens;
 }
 
 export interface MelonBatchDoc extends MelonFireRoot {
@@ -77,13 +77,18 @@ export function removeMelonFields(record: ChangeRecord): ChangeRecord {
   return record;
 }
 
-export function revisionFromBaseSnap(
-  snap: DocumentSnapshot<DocumentData>,
-): [number, MelonBatchTokens | undefined] {
-  const existingDoc = snap.data() as MelonFireBaseDoc | undefined;
-  const revision = existingDoc?.melonLatestRevision
-    ? existingDoc?.melonLatestRevision + 1
-    : MIN_REVISION;
+export interface ServerState {
+  nextRevision: number; // The one the next push writes: exclusive when reading
+  batchTokens: MelonBatchTokens;
+}
 
-  return [revision, existingDoc?.melonBatchTokens];
+export function serverStateFrom(
+  profile: DocumentSnapshot<DocumentData>,
+): ServerState {
+  const stored = profile.data() as MelonFireBaseDoc | undefined;
+
+  return {
+    nextRevision: (stored?.melonLatestRevision ?? 0) + 1,
+    batchTokens: stored?.melonBatchTokens ?? {},
+  };
 }

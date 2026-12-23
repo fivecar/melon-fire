@@ -21,7 +21,7 @@ import {
   MelonBatchDoc,
   MelonFireBaseDoc,
   removeWatermelonInternals,
-  revisionFromBaseSnap,
+  serverStateFrom,
   TableDeletes,
 } from "./format";
 
@@ -50,16 +50,18 @@ preserve atomicity.
 export async function pushChanges(
   baseDoc: DocumentReference,
   params: SyncPushArgs,
-) {
+): Promise<"transaction" | "staged"> {
   const delRefs = await findDeleteRefs(baseDoc, params);
   let delChanges = 0;
 
   Object.keys(delRefs).forEach(table => (delChanges += delRefs[table].length));
 
   if (countChanges(params.changes, delChanges) < MAX_TRANSACTION_WRITES) {
-    return await pushAllChanges(baseDoc, params, delRefs);
+    await pushAllChanges(baseDoc, params, delRefs);
+    return "transaction";
   } else {
-    return await pushBatchedChanges(baseDoc, params, delRefs);
+    await pushBatchedChanges(baseDoc, params, delRefs);
+    return "staged";
   }
 }
 
@@ -136,7 +138,7 @@ async function pushAllChanges(
 
   return await runTransaction(baseDoc.firestore, async trans => {
     const baseSnap = await trans.get(baseDoc);
-    const [revision] = revisionFromBaseSnap(baseSnap);
+    const { nextRevision: revision } = serverStateFrom(baseSnap);
     const tableDeletes: TableDeletes = {};
 
     if (revision !== lastPulledAt) {
@@ -229,7 +231,7 @@ async function pushBatchedChanges(
   const { lastPulledAt, changes } = params;
   const batchDoc = doc(collection(baseDoc, BATCH_COLLECTION));
   const baseSnap = await getDoc(baseDoc);
-  const [revision, batchTokens] = revisionFromBaseSnap(baseSnap);
+  const { nextRevision: revision, batchTokens } = serverStateFrom(baseSnap);
 
   let batch = new BatchWriter(batchDoc, revision);
   const deletes: TableDeletes = {};
