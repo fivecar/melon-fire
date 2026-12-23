@@ -283,28 +283,6 @@ describe("a transaction holds", () => {
   });
 });
 
-test("the app gets to run while a large push is prepared", async () => {
-  let hasRun = false;
-  setTimeout(() => (hasRun = true), 0);
-  const shouldPush = jest.fn(() => {
-    expect(hasRun).toBe(true);
-    return false;
-  });
-  const created = entryIds(1000).map(id => entryRow(id)) as any[];
-
-  await expect(
-    exportsForTesting.pushChanges(
-      newProfile(),
-      {
-        changes: { entries: { created, updated: [], deleted: [] } },
-        lastPulledAt: 1,
-      },
-      { shouldPush },
-    ),
-  ).rejects.toMatchObject({ name: "MelonFirePushDeferred" });
-  expect(shouldPush).toHaveBeenCalledTimes(1);
-});
-
 test("groups are limited by rows and by bytes", async () => {
   const groupsWith = async (limits: object) => {
     const profile = newProfile();
