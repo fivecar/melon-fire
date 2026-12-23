@@ -37,6 +37,82 @@ async function onSyncButtonPushOrRandomTimer(
 }
 ```
 
+### Upgrading to v5.0: deploy a security rule first
+
+What's stored in Firestore hasn't changed, so v3, v4 and v5 can share a backup.
+But if any of your users might still run v4 or older, **deploy the following rule
+before you ship v5 to anyone**, and keep it for as long as those versions are
+around:
+
+```
+match /users/{uid} {
+  function keepsBackupOrder() {
+    let changed = request.resource.data.diff(resource.data).affectedKeys();
+    return !changed.hasAny(["melonLatestRevision", "melonBatchTokens"])
+      || request.resource.data.melonLatestRevision
+        == resource.data.get("melonLatestRevision", 0) + 1;
+  }
+  allow update: if /* your own conditions && */ keepsBackupOrder();
+}
+```
+
+It says that an update of your sync doc either leaves MelonFire's revision and its
+list of batches alone, or is the next revision.
+
+Rules add up: if any other rule allows the update, this one does nothing. In
+version 2 of the rules, `match /{document=**}` inside `match /users/{uid}` also
+matches the user's doc itself. For the collections below it, write
+`match /{collection}/{document=**}`.
+
+Why it matters: when v4 and older push 500 changes or more, they don't check
+whether another device has pushed meanwhile. If one has, both use the same
+revision, and that device's changes are hidden from every later pull. In v4 that
+often healed by accident, because of a bug that made it send the same rows again
+with every large push. v5 sends a row once, so what an old version hides would
+stay hidden. With the rule, the old version's push is refused, and it pulls and
+tries again.
+
+Other things that change in v5:
+
+- `syncMelonFire` resolves to a summary of what it did, and takes options (see
+  below).
+- Pulling needs a connection. Earlier versions could take Firestore's empty offline
+  cache for an empty backup and never look again. v5 throws, and the next sync
+  starts over from where it was. For databases that were synced by an older version,
+  there's `restoreMissingRows`.
+- `syncMelonFire` throws a `ServerBehindError` when the backup is older than what
+  the device has already seen, for example because you reset it. Earlier versions
+  went on and stored only what was new.
+- Documents of rows you've deleted stay in Firestore. MelonFire's list of deletions
+  is what keeps them from coming back. If you need them gone, delete them yourself
+  along with the whole backup.
+
+### Options and results
+
+```Typescript
+const summary = await syncMelonFire(db, syncDocRef, {
+  // Asked before each upload. Return false to put it off: the rows stay unsent.
+  shouldPush: ({ path, rows, bytes }) =>
+    path === "transaction" || AppState.currentState === "active",
+  // Progress of an upload that's too large for one transaction
+  onStaged: (stagedRows, totalRows) => console.log(stagedRows / totalRows),
+  // Which deletions to send first if there are too many for one push
+  deletionOrder: ["comments", "posts"],
+});
+// { fullRead, pulledRows, push: { path, deferred, rows, bytes, revision, deletionsLeft }, retriedAfter }
+```
+
+An upload that's too large for one transaction takes about 5 ms per row, so 5,000
+rows need around half a minute. If the app is suspended in the middle, nothing is
+lost, but the next one starts from the beginning. That's what `shouldPush` is for.
+
+`restoreMissingRows(db, syncDocRef, { shouldAdd })` reads the whole backup once,
+without pushing anything. It passes the rows that this device doesn't have to
+`shouldAdd`, and adds them if that returns true. It never overwrites or deletes a
+row because of something old. `getReadState(db)` tells you whether that's needed:
+it's `"unverified"` if the database was last synced by a version before 5,
+`"complete"` once everything has been read, and `"never"` before the first sync.
+
 ### Note for Upgraders to v2.0+
 We now use a named export for `syncMelonFire`, which was needed because `microbundle` doesn't support having both a default export and a named export. So you'll now need to `import { syncMelonFire } from "melon-fire"` instead.
 
@@ -58,7 +134,8 @@ We now use a named export for `syncMelonFire`, which was needed because `microbu
   error it receives and retry sync one time on its own. This, for instance,
   automatically resolves the most common sync issue, which is that another
   writer has updated the cloud records since you last pulled changes. But in
-  cases where the first retry fails, `syncMelonFire` will throw.
+  cases where the first retry fails, `syncMelonFire` will throw. Firestore's own
+  errors come through as they are.
 - Depending on the size of your DB and your network connection, `syncMelonFire`
   could take a while (especially if, say, you're pulling or pushing a ton of
   changes). You don't necessarily have to await `syncMelonFire` if you're sure
@@ -80,12 +157,12 @@ Firestore. For example:
    annoyingly tricky. Have you considered leap seconds?
    Spring-forward/fall-back? Millisecond-level jitter/inconsistency on servers?
    If you get timestamps wrong, your DB backup gets corrupted.
-2. Firestore has a [batch write / transaction
-   limit](https://firebase.google.com/docs/firestore/manage-data/transactions#:~:text=Each%20transaction%20or%20batch%20of,a%20maximum%20of%20500%20documents.)
-   of 500 writes. How will you guarantee atomic write operations when backing
-   up, if you have more than 500 edits since the last write? Existing solutions
-   ignore this, but MelonFire makes it possible to keep a consistent backup in
-   Firestore despite this limitation.
+2. Firestore limits how much [one
+   transaction](https://firebase.google.com/docs/firestore/quotas) can write:
+   about 10 MiB, and fewer rows if they have many indexed fields. How will you
+   guarantee atomic write operations when backing up, if you have more edits than
+   that since the last write? Existing solutions ignore this, but MelonFire makes
+   it possible to keep a consistent backup in Firestore despite this limitation.
 3. WatermelonDB requires you to track the difference between creates and
    updates, as well as to maintain lazy deletion records. This makes the
    "obvious" implementation of simply calling `firestore().blah.set()`,
@@ -104,7 +181,7 @@ into Firestore. MelonFire overcomes the challenges listed above by:
 1. using atomically-incremented change counters instead of timestamps. This
    guarantees ordering even if the server changes its mind about what time it
    is. This also makes sync independent of client time.
-2. using Firestore transactions when you have less than 500 changes, for maximum
+2. using one Firestore transaction for up to 2,000 changes or 8 MiB, for maximum
    efficiency. But when your changeset is larger than that, MelonFire writes
    your changes into a side doc and a set of collections (one per table); these
    are then atomically integrated into the main backup only when all writes are
@@ -114,15 +191,16 @@ into Firestore. MelonFire overcomes the challenges listed above by:
    updates, and deletes are persisted lazily in order for future updates to be
    correct regardless of the number of revisions pulled.
 4. implementing an append-only, version-tracked set of records in Firestore that
-   shield readers against concurrent writers.
+   shield readers against concurrent writers. A pull isn't done until the revision
+   has stood still while it was reading.
 
 Though MelonFire's architecture allows it to maintain consistency despite
-Firestore's 500-write limit, note that a consequence is that large batch writes
+Firestore's transaction limits, note that a consequence is that large batch writes
 are stored in Firestore without merging with past or future records. At the
 extreme, if your app only ever pushes huge batches (e.g. you modify the same 10k
 records every day, and then want to sync with the cloud daily), you'll be
 storing a copy of those records for each sync. Whereas if you only ever pushed
-less than 500 records at a time, MelonFire would never have more than one doc in
+less than 2,000 records at a time, MelonFire would never have more than one doc in
 Firestore for any one row in your database. If someone has a clever (and
 functionally correct) alternative to this implementation, [please let me
 know](mailto:philip@sparkanvil.com).
@@ -138,11 +216,13 @@ know](mailto:philip@sparkanvil.com).
   won't maintain consistent data for you).
 - The amount of storage needed in Firestore could exceed your database size,
   depending on your usage pattern. As described in the Architecture section
-  above, MelonFire replicates records when you push more than 500 changes at a
-  time. If you sync more often than that, your Firestore data consumption will
-  stay proportional with your database size.
-- MelonFire has only been tested in one app (knowingly, by me) so far. It
-  doesn't have automation tests. I'm super-open to PRs that strengthen the
+  above, MelonFire replicates records when you push more than 2,000 changes (or
+  8 MiB) at a time. If you sync more often than that, your Firestore data
+  consumption will stay proportional with everything you've ever stored: the
+  documents of deleted rows stay.
+- MelonFire has only been used in one app (knowingly, by me) so far. Its tests run
+  whole syncs between a real WatermelonDB on SQLite and the Firestore emulator,
+  also together with v3 and v4. I'm super-open to PRs that strengthen the
   testing, as well as people [opening
   issues](https://github.com/fivecar/melon-fire/issues) on MelonFire. I just
   wanted to be upfront about the robustness of the library.
