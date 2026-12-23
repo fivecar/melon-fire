@@ -1,0 +1,208 @@
+/**
+ * For tests that run whole backups: a real WatermelonDB on SQLite, synced
+ * through melon-fire to the Firestore emulator.
+ */
+import { afterAll } from "@jest/globals";
+import { appSchema, Database, Model, tableSchema } from "@nozbe/watermelondb";
+import SQLiteAdapter from "@nozbe/watermelondb/adapters/sqlite";
+import DatabaseBridge from "@nozbe/watermelondb/adapters/sqlite/sqlite-node/DatabaseBridge";
+import logger from "@nozbe/watermelondb/utils/common/logger";
+import { getFirestore } from "@react-native-firebase/firestore";
+import * as fs from "fs";
+import * as melonFire3 from "melon-fire-3.0.1";
+import * as melonFire4 from "melon-fire-4.0.3";
+import * as os from "os";
+import * as path from "path";
+import * as currentSource from "../index";
+
+// It logs every database that's set up. Warnings and errors still show.
+logger.log = () => undefined;
+
+type Sync = (database: Database, baseDoc: any) => Promise<unknown>;
+
+/** What's in this repo, and the published versions it shares backups with. */
+export const SYNC_VERSIONS: Array<[name: string, sync: Sync]> = [
+  ["current source", currentSource.syncMelonFire],
+  ["melon-fire 3.0.1", melonFire3.syncMelonFire as Sync],
+  ["melon-fire 4.0.3", melonFire4.syncMelonFire as Sync],
+];
+
+const LISTS = "lists";
+const ENTRIES = "entries";
+
+class List extends Model {
+  static table = LISTS;
+}
+
+class Entry extends Model {
+  static table = ENTRIES;
+}
+
+const schema = appSchema({
+  version: 1,
+  tables: [
+    tableSchema({
+      name: LISTS,
+      columns: [{ name: "title", type: "string" }],
+    }),
+    tableSchema({
+      name: ENTRIES,
+      columns: [
+        { name: "list_id", type: "string", isIndexed: true },
+        { name: "title", type: "string" },
+        { name: "position", type: "number" },
+        { name: "note", type: "string", isOptional: true },
+      ],
+    }),
+  ],
+});
+
+/**
+ * Opens a fresh database in memory, or the one kept in `file` (see
+ * temporaryDatabaseFile), which is created if need be.
+ *
+ * Jest's React Native preset would pick WatermelonDB's native dispatcher
+ * (index.native.js). The moduleNameMapper in package.json picks the one for
+ * node, which uses better-sqlite3.
+ */
+export function openDatabase(file?: string): Database {
+  return new Database({
+    adapter: new SQLiteAdapter({ dbName: file, schema }),
+    modelClasses: [List, Entry],
+  });
+}
+
+const temporaryDirectories: string[] = [];
+
+afterAll(() => {
+  temporaryDirectories.forEach(directory =>
+    fs.rmSync(directory, { recursive: true, force: true }),
+  );
+});
+
+/** A path for a database that a test closes and opens again. */
+export function temporaryDatabaseFile(): string {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "melon-fire-test-"));
+  temporaryDirectories.push(directory);
+  return path.join(directory, "watermelon.db");
+}
+
+/**
+ * Cuts a database off from its storage, as when the app is killed: whatever
+ * still runs on it fails from here on. What was written stays in its file.
+ */
+export function killDatabase(database: Database) {
+  const { _tag: tag } = database.adapter.underlyingAdapter as SQLiteAdapter;
+  DatabaseBridge.connections[tag].driver.database.instance.close();
+}
+
+// Ids are often URLs, which aren't valid Firestore document ids: they need
+// encoding because of the "/". The rest is there to catch encoding mistakes.
+export const listId = (name: string | number) =>
+  `https://example.com/list ${name}/ä`;
+export const entryId = (name: string | number) =>
+  `https://example.com/feed ${name}/ä`;
+
+/** entryId() of 0 up to `count`, or of "<prefix>0" etc. */
+export const entryIds = (count: number, prefix = "") =>
+  Array.from({ length: count }, (_, i) => entryId(`${prefix}${i}`));
+
+export async function createList(database: Database, id: string) {
+  await database.write(() =>
+    database.get<List>(LISTS).create(list => {
+      list._raw.id = id;
+      list._setRaw("title", `List ${id}`);
+    }),
+  );
+}
+
+export async function createEntries(
+  database: Database,
+  ids: string[],
+  list = listId(0),
+) {
+  await database.write(() =>
+    database.batch(
+      ids.map((id, i) =>
+        database.get<Entry>(ENTRIES).prepareCreate(entry => {
+          entry._raw.id = id;
+          entry._setRaw("list_id", list);
+          entry._setRaw("title", `Entry ${id}`);
+          entry._setRaw("position", i / 7);
+        }),
+      ),
+    ),
+  );
+}
+
+export async function setPosition(
+  database: Database,
+  id: string,
+  position: number,
+) {
+  const entry = await database.get<Entry>(ENTRIES).find(id);
+  await database.write(() =>
+    entry.update(() => entry._setRaw("position", position)),
+  );
+}
+
+export async function deleteEntries(database: Database, ids: string[]) {
+  const doomed = await Promise.all(
+    ids.map(id => database.get<Entry>(ENTRIES).find(id)),
+  );
+  await database.write(() =>
+    database.batch(doomed.map(entry => entry.prepareMarkAsDeleted())),
+  );
+}
+
+const fetchRows = (database: Database, table: string) =>
+  database.get(table).query().fetch();
+
+/** Every table's rows without WatermelonDB's internals, sorted by id. */
+export async function contents(database: Database) {
+  const contentsOf = async (table: string) =>
+    (await fetchRows(database, table))
+      .map(row => {
+        const { _status, _changed, ...columns } = row._raw as any;
+        return columns;
+      })
+      .sort((a, b) => (a.id < b.id ? -1 : 1));
+
+  return { lists: await contentsOf(LISTS), entries: await contentsOf(ENTRIES) };
+}
+
+/** Ids of rows and deletions, in any table, that the next backup should send. */
+export async function unsyncedIds(database: Database): Promise<string[]> {
+  const unsyncedIn = async (table: string) => [
+    ...(await fetchRows(database, table))
+      .filter(row => row.syncStatus !== "synced")
+      .map(row => row.id),
+    ...(await database.adapter.getDeletedRecords(table)),
+  ];
+
+  return [...(await unsyncedIn(LISTS)), ...(await unsyncedIn(ENTRIES))].sort();
+}
+
+let profileCount = 0;
+
+/**
+ * A backup nobody has written to. Tests get their own rather than clear the
+ * emulator, which remembers cleared documents: transactions on them fail.
+ */
+export function newProfile(): any {
+  return profileFrom(
+    getFirestore(),
+    `backups/backup-${Date.now()}-${++profileCount}`,
+  );
+}
+
+/** The same backup as seen by another client (see openClient). */
+export const profileFrom = (client: any, profilePath: string): any =>
+  client.doc(profilePath);
+
+/** What a new install gets from the backup. */
+export async function restore(sync: Sync, profile: any) {
+  const database = openDatabase();
+  await sync(database, profile);
+  return contents(database);
+}

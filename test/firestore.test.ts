@@ -1,13 +1,8 @@
 /**
  * I got this from https://github.com/firebase/quickstart-testing
  */
-import {
-  apps,
-  clearFirestoreData,
-  initializeTestApp as mockInitializeTestApp,
-} from "@firebase/rules-unit-testing";
+import { clearFirestoreData } from "@firebase/rules-unit-testing";
 import { afterAll, describe, expect, jest, test } from "@jest/globals";
-import http from "http";
 import {
   collection,
   doc,
@@ -16,93 +11,20 @@ import {
   getFirestore,
 } from "@react-native-firebase/firestore";
 import { exportsForTesting } from "../index";
+import { closeClients, PROJECT_ID } from "./rnfbFirestoreMock";
 
-// Implements the subset of the @react-native-firebase/firestore modular API
-// (v26 and v27) that melon-fire uses, on top of the namespaced web SDK exposed
-// by @firebase/rules-unit-testing (which talks to the Firestore emulator).
-jest.mock("@react-native-firebase/firestore", () => {
-  const db = mockInitializeTestApp({
-    projectId: PROJECT_ID,
-    auth: null,
-  }).firestore();
-
-  // RNFB snapshots expose exists() as a method; the web v8 SDK uses a property.
-  function wrapSnapshot(snap: any): any {
-    return new Proxy(snap, {
-      get(target, prop) {
-        if (prop === "exists") {
-          const existsValue = target.exists;
-          return () => existsValue;
-        }
-        const value = target[prop];
-        return typeof value === "function" ? value.bind(target) : value;
-      },
-    });
-  }
-
-  // Mirrors RNFB 26/27 modular doc(): it joins the segments and calls
-  // parent.doc(path), so a DocumentReference parent (which has no .doc())
-  // throws "undefined is not a function" on device. Don't make this mock more
-  // lenient than RNFB, or tests pass on code that crashes in the app.
-  function docFn(parent: any, path?: string, ...segments: string[]): any {
-    const resolved = segments.length ? [path, ...segments].join("/") : path;
-    return resolved === undefined ? parent.doc() : parent.doc(resolved);
-  }
-
-  return {
-    __esModule: true,
-    getFirestore: () => db,
-    doc: docFn,
-    collection: (parent: any, ...segments: string[]) =>
-      parent.collection(segments.join("/")),
-    query: (q: any, ...constraints: Array<(q: any) => any>) =>
-      constraints.reduce((acc, constraint) => constraint(acc), q),
-    where:
-      (...args: any[]) =>
-      (q: any) =>
-        q.where(...args),
-    orderBy:
-      (...args: any[]) =>
-      (q: any) =>
-        q.orderBy(...args),
-    getDoc: async (ref: any) => wrapSnapshot(await ref.get()),
-    getDocs: async (q: any) => {
-      const snap = await q.get();
-      return {
-        empty: snap.empty,
-        size: snap.size,
-        docs: snap.docs.map(wrapSnapshot),
-      };
-    },
-    runTransaction: (firestore: any, fn: (trans: any) => Promise<any>) =>
-      firestore.runTransaction(fn),
-    writeBatch: (firestore: any) => firestore.batch(),
-  };
-});
-jest.setTimeout(15000);
+jest.mock("@react-native-firebase/firestore", () =>
+  require("./rnfbFirestoreMock"),
+);
 
 const { pullChanges, pushChanges, countChanges } = exportsForTesting;
-
-/**
- * The emulator will accept any project ID for testing.
- */
-const PROJECT_ID = "melon-fire-test";
 
 beforeEach(async () => {
   // Clear the database between tests
   await clearFirestoreData({ projectId: PROJECT_ID });
 });
 
-afterAll(async () => {
-  // Delete all the FirebaseApp instances created during testing
-  // Note: this does not affect or clear any data
-  await Promise.all(apps().map(app => app.delete()));
-
-  // clearFirestoreData() talks to the emulator via the `request` library, which
-  // uses Node's global HTTP agent. Since Node 19 that agent keeps sockets alive,
-  // so close the pooled socket rather than leave it open after the suite.
-  http.globalAgent.destroy();
-});
+afterAll(closeClients);
 
 describe("Melon Fire", () => {
   test("performs first pull", async () => {
