@@ -321,7 +321,7 @@ describe("three devices of different versions at random", () => {
         expect(await restore(publishedSync, profile)).toEqual(readByPublished);
       }
 
-      const { melonBatchTokens } = (await profile.get()).data();
+      const { melonBatchTokens = {} } = (await profile.get()).data();
       did.staged = Object.keys(melonBatchTokens).length;
     } catch (err) {
       err.message = `With SEED=${seed}, ${JSON.stringify(did)}: ${err.message}`;
