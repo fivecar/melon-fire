@@ -417,6 +417,30 @@ describe.each(PATHS)("a push ($path)", ({ path, limits, transactions }) => {
         }
       },
     );
+
+    // WatermelonDB keeps a deleted row until its deletion is synced, so an app
+    // has to remove that record to use the id again. Marking the deletion as
+    // synced then removes whatever has the id.
+    test("keeps a row that's added again while its deletion is sent", async () => {
+      const profile = newProfile();
+      const phone = await phoneWithChanges(profile);
+      aroundEachTransaction(profile, async (n, run) => {
+        await run();
+        if (n === transactions) {
+          await phone.adapter.destroyDeletedRecords("entries", [DOOMED]);
+          await createEntries(phone, [DOOMED], listId("again"));
+        }
+      });
+
+      await sync(phone, profile);
+      jest.restoreAllMocks();
+      expect(await entryIdsIn(phone)).toContain(DOOMED);
+      expect(await unsyncedIds(phone)).toEqual([DOOMED]);
+
+      await sync(phone, profile);
+      await expectBackedUp(phone, profile);
+      expect(await entryIdsIn(phone)).toContain(DOOMED);
+    });
   });
 
   test("whose answer is lost after it was written loses and doubles nothing", async () => {

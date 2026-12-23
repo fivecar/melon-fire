@@ -3,7 +3,7 @@ import {
   SyncDatabaseChangeSet,
   synchronize,
   SyncPushArgs,
-  SyncPushResult,
+  SyncRejectedIds,
 } from "@nozbe/watermelondb/sync";
 import { DocumentReference } from "@react-native-firebase/firestore";
 import { ServerBehindError } from "./src/errors";
@@ -12,10 +12,11 @@ import {
   adaptToLocalRows,
   getLastPushedRevision,
   markFullReadCompleted,
+  rejectDeletionsOfReaddedRows,
   selectMissing,
   setLastPushedRevision,
   TableRows,
-  withApplyHooks,
+  withWriteHooks,
 } from "./src/localState";
 import { pullChanges, SavedState } from "./src/pull";
 import {
@@ -153,11 +154,11 @@ async function sync(
   limits: Partial<PushLimits> | undefined,
   summary: SyncSummary,
 ) {
-  const push = async (params: SyncPushArgs): Promise<SyncPushResult> => {
+  const push = async (params: SyncPushArgs) => {
     const pushed = await pushChanges(baseDoc, params, options, limits);
     await setLastPushedRevision(database, params.lastPulledAt);
     summary.push = pushed.summary;
-    return { experimentalRejectedIds: pushed.rejectedIds };
+    return pushed.rejectedIds;
   };
 
   await synchronizeOnce(
@@ -193,13 +194,15 @@ async function sync(
 async function synchronizeOnce(
   database: Database,
   pull: (saved: SavedState) => Promise<PullToApply>,
-  push?: (params: SyncPushArgs) => Promise<SyncPushResult>,
+  push?: (params: SyncPushArgs) => Promise<SyncRejectedIds>,
   onApplied?: (applied: PullToApply) => void,
 ) {
   let pulled: PullToApply;
+  let pushed: SyncDatabaseChangeSet;
+  let rejectedIds: SyncRejectedIds;
 
   await synchronize({
-    database: withApplyHooks(database, {
+    database: withWriteHooks(database, {
       beforeApply: () =>
         adaptToLocalRows(database, pulled.changes, pulled.additions),
       afterApply: async () => {
@@ -208,6 +211,8 @@ async function synchronizeOnce(
         }
         onApplied?.(pulled);
       },
+      beforeMark: () =>
+        rejectDeletionsOfReaddedRows(database, pushed, rejectedIds),
     }),
     pullChanges: async ({ lastPulledAt }) => {
       pulled = await pull({
@@ -216,7 +221,13 @@ async function synchronizeOnce(
       });
       return { changes: pulled.changes, timestamp: pulled.timestamp };
     },
-    pushChanges: push,
+    pushChanges:
+      push &&
+      (async params => {
+        pushed = params.changes;
+        rejectedIds = await push(params);
+        return { experimentalRejectedIds: rejectedIds };
+      }),
     // The docs worringly say that "some edge cases may not be handled as well."
     // I don't even know what that really means, but we need this flag to be
     // true because we only keep the most recent record/version of each record.

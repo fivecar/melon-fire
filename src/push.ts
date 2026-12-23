@@ -88,9 +88,9 @@ const STAGING_GROUP_BYTES = 2 * MIB;
 // went, 8,900 didn't.
 const MAX_DELETIONS_DOC_BYTES = 900 * KIB;
 
-// Documents can also have 40,000 index entries (from Firebase's docs), and every
-// id in a list is one. Ids shorter than about 30 characters get there first.
-const MAX_DELETIONS_DOC_IDS = 30000;
+// The number of index entries per document is limited too, which short ids reach
+// first: of 16 characters, 19,000 went and 30,000 were refused.
+const MAX_DELETIONS_DOC_IDS = 15000;
 
 // Any write to the profile document, which may hold the app's own fields too,
 // makes the SDK send the whole transaction again. For a large one, staging is

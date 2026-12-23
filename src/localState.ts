@@ -1,5 +1,8 @@
 import { Database, DirtyRaw, Q } from "@nozbe/watermelondb";
-import { SyncDatabaseChangeSet } from "@nozbe/watermelondb/sync";
+import {
+  SyncDatabaseChangeSet,
+  SyncRejectedIds,
+} from "@nozbe/watermelondb/sync";
 import { getLastPulledAt } from "@nozbe/watermelondb/sync/impl";
 
 // Keys in WatermelonDB's local storage, where it also keeps its position (the
@@ -18,9 +21,15 @@ export interface TableRows {
   [tableName: string]: DirtyRaw[];
 }
 
-export interface ApplyHooks {
+export interface WriteHooks {
   beforeApply: () => Promise<void>;
   afterApply: () => Promise<void>;
+  beforeMark: () => Promise<void>;
+}
+
+interface WriteHook {
+  before?: () => Promise<void>;
+  after?: () => Promise<void>;
 }
 
 /**
@@ -54,32 +63,31 @@ export const setLastPushedRevision = (database: Database, revision: number) =>
   database.adapter.setLocal(LAST_PUSHED_REVISION_KEY, String(revision));
 
 /**
- * The database to pass to synchronize() so that `hooks` run right before and
- * after it applies what was pulled.
+ * The database to pass to synchronize() so that `hooks` run in its writes.
  *
- * synchronize() pulls, then queues a single database.write() in which it applies
- * the changes and saves its position. The app may change rows until that write
+ * synchronize() pulls, then queues a database.write() in which it applies the
+ * changes and saves its position. It pushes, then queues another one in which it
+ * marks what was pushed as synced. The app may change rows until each of them
  * starts, so only a check inside the same write sees their final state. There's
  * no option for that, hence this stand-in: it's the same database, except that
- * the first write (the applying one) is wrapped. Later ones, which mark rows as
- * synced after a push, pass through.
+ * its first two writes are wrapped.
  */
-export function withApplyHooks(
+export function withWriteHooks(
   database: Database,
-  { beforeApply, afterApply }: ApplyHooks,
+  { beforeApply, afterApply, beforeMark }: WriteHooks,
 ): Database {
-  let isApplyWrite = true;
+  const hooks = [
+    { before: beforeApply, after: afterApply },
+    { before: beforeMark },
+  ];
 
   const write: Database["write"] = (work, description) => {
-    if (!isApplyWrite) {
-      return database.write(work, description);
-    }
-    isApplyWrite = false;
+    const { before, after }: WriteHook = hooks.shift() ?? {};
 
     return database.write(async writer => {
-      await beforeApply();
+      await before?.();
       const result = await work(writer);
-      await afterApply();
+      await after?.();
       return result;
     }, description);
   };
@@ -120,6 +128,26 @@ async function dropDeletionsOfProtectedRows(
   }
 }
 
+/**
+ * Adds to `rejectedIds` the pushed deletions of rows that exist again. To mark a
+ * deletion as synced, WatermelonDB removes whatever has its id, so a row that was
+ * added again during the upload would be gone before it was ever pushed.
+ */
+export async function rejectDeletionsOfReaddedRows(
+  database: Database,
+  pushed: SyncDatabaseChangeSet,
+  rejectedIds: SyncRejectedIds,
+) {
+  for (const table of Object.keys(pushed)) {
+    if (pushed[table].deleted.length) {
+      const liveIds = new Set(await liveIdsIn(database, table));
+      rejectedIds[table] = (rejectedIds[table] ?? []).concat(
+        pushed[table].deleted.filter(id => liveIds.has(id)),
+      );
+    }
+  }
+}
+
 /** The rows this phone doesn't hold in any state, without empty tables. */
 export async function selectMissing(
   database: Database,
@@ -143,6 +171,9 @@ export async function selectMissing(
 // back to life if they counted as missing.
 const heldIds = async (database: Database, table: string) =>
   new Set([
-    ...(await database.get(table).query().fetchIds()),
+    ...(await liveIdsIn(database, table)),
     ...(await database.adapter.getDeletedRecords(table)),
   ]);
+
+const liveIdsIn = (database: Database, table: string) =>
+  database.get(table).query().fetchIds();
