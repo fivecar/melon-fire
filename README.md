@@ -19,6 +19,9 @@ or
 yarn add melon-fire
 ```
 
+You also need WatermelonDB (0.24 to 0.28) and `@react-native-firebase/firestore`
+(26.4.1 or later).
+
 ## Usage
 
 ```Typescript
@@ -35,6 +38,8 @@ async function onSyncButtonPushOrRandomTimer(
 }
 ```
 
+On a new device, the same call downloads the whole backup.
+
 Use one database per sync doc. MelonFire keeps how far it has read in the
 database, so if your app switches to another doc (when somebody else signs in, for
 example), open another database along with it.
@@ -42,7 +47,7 @@ example), open another database along with it.
 ### Security rules
 
 MelonFire writes to your sync doc and to the collections below it, so people need
-access to both. For the example above:
+access to both. For the example above, with Firebase Auth's `uid` as the `userId`:
 
 ```
 rules_version = "2";
@@ -64,9 +69,17 @@ service cloud.firestore {
 }
 ```
 
+This lets people write anything to this doc and below it. If you keep something there
+that they mustn't change, such as a role or a plan, give MelonFire a doc of its own.
+
 MelonFire doesn't delete documents since v5, so there's no `delete` here. If some of
-your users might still run v4 or older, they need it for the collections, and you need
-the rule in the next section.
+your users might still run v4 or older, add it for the collections, and replace the
+sync doc's `allow` with the condition from the next section:
+
+```
+allow read, create: if isOwner();
+allow update: if isOwner() && keepsBackupOrder();
+```
 
 ### Upgrading to v5.0: breaking changes
 
@@ -156,8 +169,10 @@ How long an upload that's too large for one transaction takes depends mostly on 
 many fields Firestore indexes, which is all of them by default. Per row, expect about
 5 ms with 20 fields and 25 ms with 100, so 5,000 rows need between half a minute and
 two. If your tables have many columns, you can [exempt
-them](https://firebase.google.com/docs/firestore/query-data/index-overview#single-field-index-exemptions)
-from indexing, all but `melonFireRevision`, which MelonFire queries.
+them](https://firebase.google.com/docs/firestore/query-data/index-overview#automatic_index_exemptions)
+from indexing: a table's whole collection, except `melonFireRevision`, which MelonFire
+queries. With more than about 160 indexed columns, Firestore [may refuse the
+upload](https://github.com/fivecar/melon-fire/issues/11) altogether.
 
 If the app is suspended in the middle, nothing is lost, but the next upload starts from
 the beginning. That's what `shouldPush` is for.
@@ -208,7 +223,8 @@ We now use a named export for `syncMelonFire`, which was needed because `microbu
   your unsent changes win. A deletion from another device wins over a change that
   hasn't been sent yet.
 - A sync that finds nothing new reads one Firestore document. Otherwise, it reads the
-  new rows, with a minimum of one read per table. A push writes one document per row.
+  rows that are new since the last pull, including those that this device has pushed
+  itself, with a minimum of one read per table. A push writes one document per row.
 - Don't call `syncMelonFire` again for the same database while it's still running. It
   does no harm, but may upload the same rows twice.
 - Please consider MelonFire's [limitations](#limits) before adopting it.
@@ -278,10 +294,11 @@ know](mailto:philip@sparkanvil.com).
   supported yet. This isn't a technical limitation — it's merely because I don't
   myself need these yet. If you have a need to process migrations, please submit
   a PR and I'll be happy to integrate your work. Or I'll get to it when I need
-  it. In the meantime, changing your schema loses data, without an error, for people
-  who have two devices and have updated your app on only one of them:
-  - A new column: when the old version changes a row, it uploads the row without
-    that column, and the backup loses its value.
+  it. In the meantime, changing your schema can lose data, without an error, for people
+  who have two devices and don't update your app on both at the same time:
+  - A new column: the old version drops it from the rows it receives. When that device
+    changes such a row later, the backup loses the column's value. If it has been
+    updated by then, the other devices lose it too.
   - A new table: the old version skips its rows, and doesn't get them after its update
     either. Call `restoreMissingRows` once after an update that adds a table, even
     though `getReadState` says `"complete"`.
