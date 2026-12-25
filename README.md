@@ -22,20 +22,51 @@ yarn add melon-fire
 ## Usage
 
 ```Typescript
-import firestore from "@react-native-firebase/firestore";
-import { Database } from  "@nozbe/watermelondb";
+import { doc, getFirestore } from "@react-native-firebase/firestore";
+import { Database } from "@nozbe/watermelondb";
 import { syncMelonFire } from "melon-fire";
 
 async function onSyncButtonPushOrRandomTimer(
   db: Database,
   userId: string,
 ) {
-  const syncDocRef = firestore()
-    .collection("users")
-    .doc(userId);
+  const syncDocRef = doc(getFirestore(), "users", userId);
   return await syncMelonFire(db, syncDocRef);
 }
 ```
+
+Use one database per sync doc. MelonFire keeps how far it has read in the
+database, so if your app switches to another doc (when somebody else signs in, for
+example), open another database along with it.
+
+### Security rules
+
+MelonFire writes to your sync doc and to the collections below it, so people need
+access to both. For the example above:
+
+```
+rules_version = "2";
+service cloud.firestore {
+  match /databases/{database}/documents {
+    match /users/{uid} {
+      function isOwner() {
+        return request.auth != null && request.auth.uid == uid;
+      }
+      allow read, create, update: if isOwner();
+
+      // One collection per table, melonDeletes, and melonBatches with a
+      // collection per table below each batch
+      match /{collection}/{document=**} {
+        allow read, create, update: if isOwner();
+      }
+    }
+  }
+}
+```
+
+MelonFire doesn't delete documents since v5, so there's no `delete` here. If some of
+your users might still run v4 or older, they need it for the collections, and you need
+the rule in the next section.
 
 ### Upgrading to v5.0: breaking changes
 
@@ -121,9 +152,15 @@ const summary = await syncMelonFire(db, syncDocRef, {
 // { fullRead, pulledRows, push: { path, deferred, rows, bytes, revision, deletionsLeft }, retriedAfter }
 ```
 
-An upload that's too large for one transaction takes about 5 ms per row, so 5,000
-rows need around half a minute. If the app is suspended in the middle, nothing is
-lost, but the next one starts from the beginning. That's what `shouldPush` is for.
+How long an upload that's too large for one transaction takes depends mostly on how
+many fields Firestore indexes, which is all of them by default. Per row, expect about
+5 ms with 20 fields and 25 ms with 100, so 5,000 rows need between half a minute and
+two. If your tables have many columns, you can [exempt
+them](https://firebase.google.com/docs/firestore/query-data/index-overview#single-field-index-exemptions)
+from indexing, all but `melonFireRevision`, which MelonFire queries.
+
+If the app is suspended in the middle, nothing is lost, but the next upload starts from
+the beginning. That's what `shouldPush` is for.
 
 `restoreMissingRows(db, syncDocRef, { shouldAdd })` reads the whole backup once,
 without pushing anything. It passes the rows that this device doesn't have to
@@ -131,6 +168,9 @@ without pushing anything. It passes the rows that this device doesn't have to
 row because of something old. `getReadState(db)` tells you whether that's needed:
 it's `"unverified"` if the database was last synced by a version before 5,
 `"complete"` once everything has been read, and `"never"` before the first sync.
+
+If `deletionsLeft` is above 0, there were more deletions than fit in one push. The next
+sync sends more of them.
 
 ### Note for Upgraders to v2.0+
 We now use a named export for `syncMelonFire`, which was needed because `microbundle` doesn't support having both a default export and a named export. So you'll now need to `import { syncMelonFire } from "melon-fire"` instead.
@@ -143,8 +183,9 @@ We now use a named export for `syncMelonFire`, which was needed because `microbu
 - You pass a `DocumentReference` to MelonFire, which will then write several of
   its own fields into the document (currently: `melonLatestRevision`,
   `melonLatestDate`, and `melonBatchTokens`). It'll also create
-  a collection under `syncDocRef` for each table in your database, as well as a
-  collection called `melonDeletes` where it stores deletions. If you don't
+  a collection under `syncDocRef` for each table in your database, as well as
+  collections called `melonDeletes`, where it stores deletions, and `melonBatches`,
+  for pushes that are too large for one transaction. If you don't
   mind these fields and collections living in a shared doc with other things
   (e.g. if you want MelonFire's data to be kept in your user's profile doc),
   it's fine; MelonFire won't overwrite your other fields/collections.
@@ -163,6 +204,13 @@ We now use a named export for `syncMelonFire`, which was needed because `microbu
   to be modifying the database even while sync is running (since your new
   changes might conflict with what it pulls down from the cloud). But this is
   ultimately up to your judgment — you know your app best.
+- If a row was changed on two devices, WatermelonDB merges it column by column, and
+  your unsent changes win. A deletion from another device wins over a change that
+  hasn't been sent yet.
+- A sync that finds nothing new reads one Firestore document. Otherwise, it reads the
+  new rows, with a minimum of one read per table. A push writes one document per row.
+- Don't call `syncMelonFire` again for the same database while it's still running. It
+  does no harm, but may upload the same rows twice.
 - Please consider MelonFire's [limitations](#limits) before adopting it.
 
 ## How It Works
@@ -230,9 +278,13 @@ know](mailto:philip@sparkanvil.com).
   supported yet. This isn't a technical limitation — it's merely because I don't
   myself need these yet. If you have a need to process migrations, please submit
   a PR and I'll be happy to integrate your work. Or I'll get to it when I need
-  it. If you use MelonFire in the meantime, just realize this means that
-  migrations won't work (i.e. if you start changing your schema, this library
-  won't maintain consistent data for you).
+  it. In the meantime, changing your schema loses data, without an error, for people
+  who have two devices and have updated your app on only one of them:
+  - A new column: when the old version changes a row, it uploads the row without
+    that column, and the backup loses its value.
+  - A new table: the old version skips its rows, and doesn't get them after its update
+    either. Call `restoreMissingRows` once after an update that adds a table, even
+    though `getReadState` says `"complete"`.
 - A row that Firestore refuses, such as one above its limit of 1 MiB per document,
   keeps everything from being pushed until the row is changed or deleted.
 - The amount of storage needed in Firestore could exceed your database size,
@@ -243,7 +295,7 @@ know](mailto:philip@sparkanvil.com).
   documents of deleted rows stay.
 - MelonFire has only been used in one app (knowingly, by me) so far. Its tests run
   whole syncs between a real WatermelonDB on SQLite and the Firestore emulator,
-  also together with v3 and v4. I'm super-open to PRs that strengthen the
-  testing, as well as people [opening
-  issues](https://github.com/fivecar/melon-fire/issues) on MelonFire. I just
-  wanted to be upfront about the robustness of the library.
+  also together with v3 and v4. They don't cover
+  Android or iOS devices. I'm super-open to PRs that strengthen the testing, as well
+  as people [opening issues](https://github.com/fivecar/melon-fire/issues) on
+  MelonFire. I just wanted to be upfront about the robustness of the library.
