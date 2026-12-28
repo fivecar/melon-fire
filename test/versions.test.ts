@@ -216,24 +216,21 @@ describe("three devices of different versions at random", () => {
       const device = isLost ? current : anyDevice;
       const other = pick(devices.filter(candidate => candidate !== device));
       const at = device === current ? 1 + below(3) : 1; // They have only one
-      const transactions = aroundEachTransaction(
-        device.profile,
-        async (n, run) => {
-          if (n !== at) {
-            return run();
-          }
-          if (isLost) {
-            did.lost++;
-            await run();
-            throw { code: "firestore/unavailable" };
-          }
-          did.interrupted++;
-          await sync(other);
+      aroundEachTransaction(device.profile, async (n, run) => {
+        if (n !== at) {
           return run();
-        },
-      );
+        }
+        if (isLost) {
+          did.lost++;
+          await run();
+          throw { code: "firestore/unavailable" };
+        }
+        did.interrupted++;
+        await sync(other);
+        return run();
+      });
       await sync(device);
-      transactions.mockRestore();
+      device.profile.firestore.runTransaction.mockRestore();
     };
 
     /** Deleted everywhere, and the published devices know. */

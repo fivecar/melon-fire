@@ -4,7 +4,6 @@ import {
   collection,
   doc,
   DocumentReference,
-  DocumentSnapshot,
   getDocFromServer,
   getDocsFromServer,
   orderBy,
@@ -27,6 +26,9 @@ import {
   TableDeletes,
 } from "./format";
 import { TableRows } from "./localState";
+
+// Giving up a transaction looks to the SDK like a reason to run it again
+const READ_ONLY = { maxAttempts: 1 };
 
 interface Change {
   revision: number;
@@ -101,46 +103,38 @@ export async function pullChanges(
 /**
  * Reads the backup's state, which has to be at `minNextRevision` or beyond.
  *
- * getDocFromServer alone doesn't prove that it isn't. If the app listens to the
- * same document, the SDK can answer from that listener, which may not have
- * caught up yet, for example right after the app was suspended. A transaction
- * always asks the server.
+ * In a transaction, because that always asks the server. getDocFromServer can
+ * answer from a listener that the app has on the same document, and that one may
+ * not have caught up yet, for example right after the app was suspended. We'd
+ * take the backup for one that was set back, or a pull for complete that isn't.
  */
 async function readServerState(
   baseDoc: DocumentReference,
   minNextRevision: number,
 ): Promise<ServerState> {
-  const latest = serverStateFrom(await getDocFromServer(baseDoc));
-
-  if (latest.nextRevision >= minNextRevision) {
-    return latest;
-  }
-  const confirmed = serverStateFrom(await getDocInTransaction(baseDoc));
-
-  if (confirmed.nextRevision < minNextRevision) {
-    throw new ServerBehindError(minNextRevision, confirmed.nextRevision);
-  }
-  return confirmed;
-}
-
-async function getDocInTransaction(
-  document: DocumentReference,
-): Promise<DocumentSnapshot> {
-  let snapshot: DocumentSnapshot | undefined;
+  let server: ServerState | undefined;
 
   try {
-    await runTransaction(document.firestore, async trans => {
-      snapshot = await trans.get(document);
-      // There's nothing to commit, and Firestore refuses to commit a read of a
-      // document that has been deleted.
-      throw Error("Only the read was needed");
-    });
+    await runTransaction(
+      baseDoc.firestore,
+      async trans => {
+        server = serverStateFrom(await trans.get(baseDoc));
+        // There's nothing to commit, and Firestore refuses to commit a read of a
+        // document that has been deleted.
+        throw Error("Only the read was needed");
+      },
+      READ_ONLY,
+    );
   } catch (err) {
-    if (!snapshot) {
+    if (!server) {
       throw err;
     }
   }
-  return snapshot!;
+
+  if (server!.nextRevision < minNextRevision) {
+    throw new ServerBehindError(minNextRevision, server!.nextRevision);
+  }
+  return server!;
 }
 
 /** The lowest next revision that the backup can have, going by this device. */

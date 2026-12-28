@@ -334,27 +334,43 @@ const READS = [
   "getDocsFromServer",
 ] as const;
 
+// How a pull reads the profile: in a transaction that's given up after the read
+const isRead = (options?: { maxAttempts?: number }) =>
+  options?.maxAttempts === 1;
+
 /**
- * Calls `hook` before every read outside of transactions, with 1 for the first
- * one. If it returns a function, that's called when the read is over. Ends with
- * jest.restoreAllMocks().
+ * Calls `hook` before every read outside of a push's transactions, with 1 for
+ * the first one. If it returns a function, that's called when the read is over.
+ * Ends with jest.restoreAllMocks().
  */
 export function beforeEachRead(hook: (n: number) => unknown) {
   let reads = 0;
 
+  async function hooked(read: () => Promise<any>) {
+    const afterRead = await hook(++reads);
+    try {
+      return await read();
+    } finally {
+      if (typeof afterRead === "function") {
+        await afterRead();
+      }
+    }
+  }
+
   READS.forEach(name => {
     const read = firestore[name] as (target: any) => Promise<any>;
-    jest.spyOn(firestore as any, name).mockImplementation(async target => {
-      const afterRead = await hook(++reads);
-      try {
-        return await read(target);
-      } finally {
-        if (typeof afterRead === "function") {
-          await afterRead();
-        }
-      }
-    });
+    jest
+      .spyOn(firestore as any, name)
+      .mockImplementation(target => hooked(() => read(target)));
   });
+
+  const { runTransaction } = firestore;
+  jest
+    .spyOn(firestore, "runTransaction")
+    .mockImplementation((client, update, options): Promise<any> => {
+      const run = () => runTransaction(client, update, options);
+      return isRead(options) ? hooked(run) : run();
+    });
 }
 
 /** How many reads `work` makes. */
@@ -367,19 +383,25 @@ export async function countReads(work: () => Promise<unknown>) {
 }
 
 /**
- * Calls `hook` in place of every transaction of a client, with 1 for the first
- * one and a function that runs it. Ends with jest.restoreAllMocks().
+ * Calls `hook` in place of every transaction of a client that writes, with 1 for
+ * the first one and a function that runs it. Ends with jest.restoreAllMocks().
+ * Returns a mock that was called with what each of them got.
  */
 export function aroundEachTransaction(
   { firestore: client }: any,
   hook: (n: number, run: () => Promise<unknown>) => unknown,
 ) {
   const runTransaction = client.runTransaction;
-  let transactions = 0;
+  const written = jest.fn(async (update: any, options?: any) =>
+    hook(written.mock.calls.length, () => runTransaction(update, options)),
+  );
 
-  return jest
+  jest
     .spyOn(client, "runTransaction")
-    .mockImplementation(async (...args: any[]) =>
-      hook(++transactions, () => runTransaction(...args)),
+    .mockImplementation((update: any, options: any) =>
+      isRead(options)
+        ? runTransaction(update, options)
+        : written(update, options),
     );
+  return written;
 }
