@@ -4,10 +4,12 @@ import {
   collection,
   doc,
   DocumentReference,
+  DocumentSnapshot,
   getDocFromServer,
   getDocsFromServer,
   orderBy,
   query,
+  runTransaction,
   where,
 } from "@react-native-firebase/firestore";
 import { BackupDamagedError, ServerBehindError } from "./errors";
@@ -80,8 +82,7 @@ export async function pullChanges(
   saved: SavedState,
   fromRevision = saved.lastPulledAt ?? MIN_REVISION,
 ): Promise<PulledChanges> {
-  const server = await readServerState(baseDoc);
-  assertNotBehind(server, saved);
+  const server = await readServerState(baseDoc, nextRevisionKnownTo(saved));
 
   const { latest, nextRevision } = await readChanges(
     tables,
@@ -97,23 +98,62 @@ export async function pullChanges(
   };
 }
 
-const readServerState = async (baseDoc: DocumentReference) =>
-  serverStateFrom(await getDocFromServer(baseDoc));
+/**
+ * Reads the backup's state, which has to be at `minNextRevision` or beyond.
+ *
+ * getDocFromServer alone doesn't prove that it isn't. If the app listens to the
+ * same document, the SDK can answer from that listener, which may not have
+ * caught up yet, for example right after the app was suspended. A transaction
+ * always asks the server.
+ */
+async function readServerState(
+  baseDoc: DocumentReference,
+  minNextRevision: number,
+): Promise<ServerState> {
+  const latest = serverStateFrom(await getDocFromServer(baseDoc));
 
-function assertNotBehind(
-  { nextRevision }: ServerState,
-  { lastPulledAt, lastPushedRevision }: SavedState,
-) {
+  if (latest.nextRevision >= minNextRevision) {
+    return latest;
+  }
+  const confirmed = serverStateFrom(await getDocInTransaction(baseDoc));
+
+  if (confirmed.nextRevision < minNextRevision) {
+    throw new ServerBehindError(minNextRevision, confirmed.nextRevision);
+  }
+  return confirmed;
+}
+
+async function getDocInTransaction(
+  document: DocumentReference,
+): Promise<DocumentSnapshot> {
+  let snapshot: DocumentSnapshot | undefined;
+
+  try {
+    await runTransaction(document.firestore, async trans => {
+      snapshot = await trans.get(document);
+      // There's nothing to commit, and Firestore refuses to commit a read of a
+      // document that has been deleted.
+      throw Error("Only the read was needed");
+    });
+  } catch (err) {
+    if (!snapshot) {
+      throw err;
+    }
+  }
+  return snapshot!;
+}
+
+/** The lowest next revision that the backup can have, going by this device. */
+function nextRevisionKnownTo({
+  lastPulledAt,
+  lastPushedRevision,
+}: SavedState): number {
   if (!lastPulledAt) {
-    return;
+    return MIN_REVISION;
   }
   // The position stays at the revision this phone pushed until the next pull, so
   // on its own it wouldn't show that exactly that push is gone.
-  const expected = Math.max(lastPulledAt, (lastPushedRevision ?? 0) + 1);
-
-  if (nextRevision < expected) {
-    throw new ServerBehindError(expected, nextRevision);
-  }
+  return Math.max(lastPulledAt, (lastPushedRevision ?? 0) + 1);
 }
 
 /**
@@ -136,10 +176,7 @@ async function readChanges(
   while (start < current.nextRevision) {
     await readRevisions(baseDoc, start, current, latest);
     start = current.nextRevision;
-    current = await readServerState(baseDoc);
-  }
-  if (current.nextRevision < start) {
-    throw new ServerBehindError(start, current.nextRevision);
+    current = await readServerState(baseDoc, start);
   }
 
   return { latest, nextRevision: start };

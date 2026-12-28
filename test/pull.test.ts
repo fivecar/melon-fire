@@ -17,6 +17,7 @@ import {
   syncMelonFire,
 } from "../index";
 import {
+  aroundEachTransaction,
   beforeEachRead,
   contents,
   countReads,
@@ -492,6 +493,45 @@ describe("a backup that's behind the phone", () => {
     await profile.update({ melonLatestRevision: 2 });
 
     await expectRefusal(phone, profile);
+  });
+
+  // The SDK can answer a server read from a listener that hasn't caught up
+  test.each([
+    ["at the start", 1],
+    // After the profile, revision 3 of both tables and its deletions
+    ["at the end", 5],
+  ])(
+    "isn't assumed because of an outdated read %s",
+    async (_when, outdated) => {
+      const profile = newProfile();
+      const phone = await phoneAhead(profile);
+      await writeRevision(profile, 3, { entries: [entryRow(DOOMED)] });
+      beforeEachRead(async n => {
+        if (n === outdated) {
+          await profile.update({ melonLatestRevision: 1 });
+          return () => profile.update({ melonLatestRevision: 3 });
+        }
+      });
+
+      await syncMelonFire(phone, profile);
+      jest.restoreAllMocks();
+      expect(await unsyncedIds(phone)).toEqual([]);
+      expect(await restoredEntries(profile)).toEqual(
+        (await contents(phone)).entries,
+      );
+    },
+  );
+
+  test("isn't assumed when the connection is lost before that's confirmed", async () => {
+    const profile = newProfile();
+    const phone = await phoneAhead(profile);
+    await profile.update({ melonLatestRevision: 1 });
+    aroundEachTransaction(profile, () => {
+      throw UNAVAILABLE;
+    });
+
+    await expect(syncMelonFire(phone, profile)).rejects.toBe(UNAVAILABLE);
+    expect(await unsyncedIds(phone)).toEqual(entryIds(1, "unsent "));
   });
 
   test("isn't assumed after a push that's still there", async () => {
