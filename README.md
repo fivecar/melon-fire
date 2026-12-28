@@ -222,7 +222,7 @@ We now use a named export for `syncMelonFire`, which was needed because `microbu
 - If a row was changed on two devices, WatermelonDB merges it column by column, and
   your unsent changes win. A deletion from another device wins over a change that
   hasn't been sent yet.
-- A sync that finds nothing new reads one Firestore document. Otherwise, it reads the
+- A sync that finds nothing new reads your sync doc twice. Otherwise, it also reads the
   rows that are new since the last pull, including those that this device has pushed
   itself, with a minimum of one read per table. A push writes one document per row.
 - Don't call `syncMelonFire` again for the same database while it's still running. It

@@ -473,6 +473,34 @@ describe("while a listener to the profile lags behind", () => {
     });
   });
 
+  // An app may delete rows on that condition, for example to empty its trash
+  test("a sync with nothing to send still brings what others have pushed", async () => {
+    const profile = newProfile();
+    const phone = openDatabase();
+    await writeRevision(profile, 1, { entries: [entryRow(KEPT)] });
+    await syncMelonFire(phone, profile);
+    await letProfileReadsLag(profile);
+    const putBack = entryRow(KEPT, { list_id: NEW_LIST });
+    await writeRevision(profile, 2, { entries: [putBack] });
+
+    expect((await syncMelonFire(phone, profile)).pulledRows).toBe(1);
+    expect(await rowOf(phone, KEPT)).toEqual(putBack);
+  });
+
+  test("a push after someone else's needs no second try", async () => {
+    const profile = newProfile();
+    const phone = openDatabase();
+    await writeRevision(profile, 1, { entries: [entryRow(KEPT)] });
+    await syncMelonFire(phone, profile);
+    await letProfileReadsLag(profile);
+    await writeRevision(profile, 2, { entries: [entryRow(OTHER)] });
+    await createEntries(phone, [DOOMED]);
+
+    const summary = await syncMelonFire(phone, profile);
+    expect(summary.retriedAfter).toBeUndefined();
+    expect(summary.push).toMatchObject({ path: "transaction", revision: 3 });
+  });
+
   test("the backup isn't taken for one that was set back", async () => {
     const profile = newProfile();
     await writeRevision(profile, 1, { entries: [entryRow(KEPT)] });

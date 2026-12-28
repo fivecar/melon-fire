@@ -106,7 +106,8 @@ export async function pullChanges(
  * getDocFromServer comes first because without a connection it fails soon, and
  * with a clear error. But if the app listens to the same document, the SDK can
  * answer from that listener, which may not have caught up yet, for example right
- * after the app was suspended. So it doesn't prove that the backup was set back.
+ * after the app was suspended. So it proves neither that the backup was set back
+ * nor that there's nothing new, which readChanges() confirms at the end.
  */
 async function readServerState(
   baseDoc: DocumentReference,
@@ -182,12 +183,13 @@ async function readChanges(
   let start = fromRevision;
   let current = server;
 
-  while (start < current.nextRevision) {
+  // At least once: `server` may be outdated, and only what the server confirms
+  // proves that there's nothing newer. Apps delete rows because of that.
+  do {
     await readRevisions(baseDoc, start, current, latest);
     start = current.nextRevision;
-    // An outdated answer would end the pull without the rows that have moved
     current = await confirmServerState(baseDoc, start);
-  }
+  } while (start < current.nextRevision);
 
   return { latest, nextRevision: start };
 }
