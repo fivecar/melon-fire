@@ -101,14 +101,29 @@ export async function pullChanges(
 }
 
 /**
- * Reads the backup's state, which has to be at `minNextRevision` or beyond.
+ * Reads the backup's state for the start of a pull: `minNextRevision` or beyond.
  *
- * In a transaction, because that always asks the server. getDocFromServer can
- * answer from a listener that the app has on the same document, and that one may
- * not have caught up yet, for example right after the app was suspended. We'd
- * take the backup for one that was set back, or a pull for complete that isn't.
+ * getDocFromServer comes first because without a connection it fails soon, and
+ * with a clear error. But if the app listens to the same document, the SDK can
+ * answer from that listener, which may not have caught up yet, for example right
+ * after the app was suspended. So it doesn't prove that the backup was set back.
  */
 async function readServerState(
+  baseDoc: DocumentReference,
+  minNextRevision: number,
+): Promise<ServerState> {
+  const server = serverStateFrom(await getDocFromServer(baseDoc));
+
+  return server.nextRevision >= minNextRevision
+    ? server
+    : confirmServerState(baseDoc, minNextRevision);
+}
+
+/**
+ * Like readServerState(), but in a transaction, which always asks the server.
+ * @throws ServerBehindError if the backup is behind `minNextRevision`.
+ */
+async function confirmServerState(
   baseDoc: DocumentReference,
   minNextRevision: number,
 ): Promise<ServerState> {
@@ -170,7 +185,8 @@ async function readChanges(
   while (start < current.nextRevision) {
     await readRevisions(baseDoc, start, current, latest);
     start = current.nextRevision;
-    current = await readServerState(baseDoc, start);
+    // An outdated answer would end the pull without the rows that have moved
+    current = await confirmServerState(baseDoc, start);
   }
 
   return { latest, nextRevision: start };

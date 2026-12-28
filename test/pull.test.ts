@@ -513,7 +513,7 @@ describe("a backup that's behind the phone", () => {
     await refused.toBeInstanceOf(ServerBehindError);
     jest.restoreAllMocks();
 
-    expect(reads).toBe(1); // Of the profile: no second try, and no rows
+    expect(reads).toBe(2); // Of the profile: no second try, and no rows
     expect(await serverDocuments(profile)).toEqual(documents);
     expect(await contents(phone)).toEqual(rows);
     expect(unsent).toEqual(entryIds(1, "unsent "));
@@ -546,6 +546,21 @@ describe("a backup that's behind the phone", () => {
     await profile.update({ melonLatestRevision: 2 });
 
     await expectRefusal(phone, profile);
+  });
+
+  test("isn't assumed when the connection is lost before that's confirmed", async () => {
+    const profile = newProfile();
+    const phone = await phoneAhead(profile);
+    await profile.update({ melonLatestRevision: 1 });
+    // Each of the two tries reads the profile, and then asks to confirm it
+    beforeEachRead(n => {
+      if (n % 2 === 0) {
+        throw UNAVAILABLE;
+      }
+    });
+
+    await expect(syncMelonFire(phone, profile)).rejects.toBe(UNAVAILABLE);
+    expect(await unsyncedIds(phone)).toEqual(entryIds(1, "unsent "));
   });
 
   test("isn't assumed after a push that's still there", async () => {
