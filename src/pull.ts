@@ -8,6 +8,7 @@ import {
   getDocsFromServer,
   orderBy,
   query,
+  runTransaction,
   where,
 } from "@react-native-firebase/firestore";
 import { BackupDamagedError, ServerBehindError } from "./errors";
@@ -25,6 +26,9 @@ import {
   TableDeletes,
 } from "./format";
 import { TableRows } from "./localState";
+
+// Giving up a transaction looks to the SDK like a reason to run it again
+const READ_ONLY = { maxAttempts: 1 };
 
 interface Change {
   revision: number;
@@ -80,8 +84,7 @@ export async function pullChanges(
   saved: SavedState,
   fromRevision = saved.lastPulledAt ?? MIN_REVISION,
 ): Promise<PulledChanges> {
-  const server = await readServerState(baseDoc);
-  assertNotBehind(server, saved);
+  const server = await readServerState(baseDoc, nextRevisionKnownTo(saved));
 
   const { latest, nextRevision } = await readChanges(
     tables,
@@ -97,23 +100,70 @@ export async function pullChanges(
   };
 }
 
-const readServerState = async (baseDoc: DocumentReference) =>
-  serverStateFrom(await getDocFromServer(baseDoc));
+/**
+ * Reads the backup's state for the start of a pull: `minNextRevision` or beyond.
+ *
+ * getDocFromServer comes first because without a connection it fails soon, and
+ * with a clear error. But if the app listens to the same document, the SDK can
+ * answer from that listener, which may not have caught up yet, for example right
+ * after the app was suspended. So it proves neither that the backup was set back
+ * nor that there's nothing new, which readChanges() confirms at the end.
+ */
+async function readServerState(
+  baseDoc: DocumentReference,
+  minNextRevision: number,
+): Promise<ServerState> {
+  const server = serverStateFrom(await getDocFromServer(baseDoc));
 
-function assertNotBehind(
-  { nextRevision }: ServerState,
-  { lastPulledAt, lastPushedRevision }: SavedState,
-) {
+  return server.nextRevision >= minNextRevision
+    ? server
+    : confirmServerState(baseDoc, minNextRevision);
+}
+
+/**
+ * Like readServerState(), but in a transaction, which always asks the server.
+ * @throws ServerBehindError if the backup is behind `minNextRevision`.
+ */
+async function confirmServerState(
+  baseDoc: DocumentReference,
+  minNextRevision: number,
+): Promise<ServerState> {
+  let server: ServerState | undefined;
+
+  try {
+    await runTransaction(
+      baseDoc.firestore,
+      async trans => {
+        server = serverStateFrom(await trans.get(baseDoc));
+        // There's nothing to commit, and Firestore refuses to commit a read of a
+        // document that has been deleted.
+        throw Error("Only the read was needed");
+      },
+      READ_ONLY,
+    );
+  } catch (err) {
+    if (!server) {
+      throw err;
+    }
+  }
+
+  if (server!.nextRevision < minNextRevision) {
+    throw new ServerBehindError(minNextRevision, server!.nextRevision);
+  }
+  return server!;
+}
+
+/** The lowest next revision that the backup can have, going by this device. */
+function nextRevisionKnownTo({
+  lastPulledAt,
+  lastPushedRevision,
+}: SavedState): number {
   if (!lastPulledAt) {
-    return;
+    return MIN_REVISION;
   }
   // The position stays at the revision this phone pushed until the next pull, so
   // on its own it wouldn't show that exactly that push is gone.
-  const expected = Math.max(lastPulledAt, (lastPushedRevision ?? 0) + 1);
-
-  if (nextRevision < expected) {
-    throw new ServerBehindError(expected, nextRevision);
-  }
+  return Math.max(lastPulledAt, (lastPushedRevision ?? 0) + 1);
 }
 
 /**
@@ -133,14 +183,13 @@ async function readChanges(
   let start = fromRevision;
   let current = server;
 
-  while (start < current.nextRevision) {
+  // At least once: `server` may be outdated, and only what the server confirms
+  // proves that there's nothing newer. Apps delete rows because of that.
+  do {
     await readRevisions(baseDoc, start, current, latest);
     start = current.nextRevision;
-    current = await readServerState(baseDoc);
-  }
-  if (current.nextRevision < start) {
-    throw new ServerBehindError(start, current.nextRevision);
-  }
+    current = await confirmServerState(baseDoc, start);
+  } while (start < current.nextRevision);
 
   return { latest, nextRevision: start };
 }

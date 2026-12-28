@@ -16,6 +16,7 @@ import {
   syncMelonFire,
 } from "../index";
 import {
+  aroundEachTransaction,
   beforeEachRead,
   contents,
   countReads,
@@ -371,9 +372,9 @@ test("the read state tells who has read what", async () => {
   // The pull counts even if the push after it fails
   const tablet = openDatabase();
   await createEntries(tablet, [NEW]);
-  jest
-    .spyOn(profile.firestore, "runTransaction")
-    .mockImplementation(() => Promise.reject(Error("The push failed")));
+  aroundEachTransaction(profile, () => {
+    throw Error("The push failed");
+  });
   await expect(syncMelonFire(tablet, profile)).rejects.toThrow(
     "The push failed",
   );

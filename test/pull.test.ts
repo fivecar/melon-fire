@@ -17,6 +17,7 @@ import {
   syncMelonFire,
 } from "../index";
 import {
+  aroundEachTransaction,
   beforeEachRead,
   contents,
   countReads,
@@ -433,6 +434,87 @@ describe("while another device pushes", () => {
   });
 });
 
+// If the app listens to the profile, the SDK can answer a server read from that
+// listener, which may not have caught up yet.
+describe("while a listener to the profile lags behind", () => {
+  /** From now on, getDocFromServer(profile) returns what's there now. */
+  async function letProfileReadsLag(profile: any) {
+    const outdated = await profile.get();
+    const get = profile.get.bind(profile);
+
+    jest
+      .spyOn(profile, "get")
+      .mockImplementation(async (options?: any) =>
+        options?.source === "server" ? outdated : get(options),
+      );
+  }
+
+  test("a restore has the rows that another device moves meanwhile", async () => {
+    const profile = newProfile();
+    const oldLists = [{ id: listId(0), title: "Old" }];
+    const newLists = [{ id: listId(0), title: "New" }];
+    await writeRevision(profile, 1, {
+      lists: oldLists,
+      entries: [entryRow(KEPT)],
+    });
+    await letProfileReadsLag(profile);
+    // Reads that start together wait for it, or they may be faster
+    let push: Promise<void>;
+    beforeEachRead(n => {
+      if (n === 2) {
+        push = writeRevision(profile, 2, { lists: newLists });
+      }
+      return push;
+    });
+
+    expect(await restore(syncMelonFire, profile)).toEqual({
+      lists: newLists,
+      entries: [entryRow(KEPT)],
+    });
+  });
+
+  // An app may delete rows on that condition, for example to empty its trash
+  test("a sync with nothing to send still brings what others have pushed", async () => {
+    const profile = newProfile();
+    const phone = openDatabase();
+    await writeRevision(profile, 1, { entries: [entryRow(KEPT)] });
+    await syncMelonFire(phone, profile);
+    await letProfileReadsLag(profile);
+    const putBack = entryRow(KEPT, { list_id: NEW_LIST });
+    await writeRevision(profile, 2, { entries: [putBack] });
+
+    expect((await syncMelonFire(phone, profile)).pulledRows).toBe(1);
+    expect(await rowOf(phone, KEPT)).toEqual(putBack);
+  });
+
+  test("a push after someone else's needs no second try", async () => {
+    const profile = newProfile();
+    const phone = openDatabase();
+    await writeRevision(profile, 1, { entries: [entryRow(KEPT)] });
+    await syncMelonFire(phone, profile);
+    await letProfileReadsLag(profile);
+    await writeRevision(profile, 2, { entries: [entryRow(OTHER)] });
+    await createEntries(phone, [DOOMED]);
+
+    const summary = await syncMelonFire(phone, profile);
+    expect(summary.retriedAfter).toBeUndefined();
+    expect(summary.push).toMatchObject({ path: "transaction", revision: 3 });
+  });
+
+  test("the backup isn't taken for one that was set back", async () => {
+    const profile = newProfile();
+    await writeRevision(profile, 1, { entries: [entryRow(KEPT)] });
+    await letProfileReadsLag(profile);
+    await writeRevision(profile, 2, { entries: [entryRow(OTHER)] });
+    const phone = openDatabase();
+    await syncMelonFire(phone, profile);
+    await createEntries(phone, [DOOMED]);
+
+    await syncMelonFire(phone, profile);
+    expect(await unsyncedIds(phone)).toEqual([]);
+  });
+});
+
 describe("a backup that's behind the phone", () => {
   const LAST_PUSHED_REVISION_KEY = "melonfire_last_pushed_revision";
 
@@ -459,7 +541,7 @@ describe("a backup that's behind the phone", () => {
     await refused.toBeInstanceOf(ServerBehindError);
     jest.restoreAllMocks();
 
-    expect(reads).toBe(1); // Of the profile: no second try, and no rows
+    expect(reads).toBe(2); // Of the profile: no second try, and no rows
     expect(await serverDocuments(profile)).toEqual(documents);
     expect(await contents(phone)).toEqual(rows);
     expect(unsent).toEqual(entryIds(1, "unsent "));
@@ -492,6 +574,21 @@ describe("a backup that's behind the phone", () => {
     await profile.update({ melonLatestRevision: 2 });
 
     await expectRefusal(phone, profile);
+  });
+
+  test("isn't assumed when the connection is lost before that's confirmed", async () => {
+    const profile = newProfile();
+    const phone = await phoneAhead(profile);
+    await profile.update({ melonLatestRevision: 1 });
+    // Each of the two tries reads the profile, and then asks to confirm it
+    beforeEachRead(n => {
+      if (n % 2 === 0) {
+        throw UNAVAILABLE;
+      }
+    });
+
+    await expect(syncMelonFire(phone, profile)).rejects.toBe(UNAVAILABLE);
+    expect(await unsyncedIds(phone)).toEqual(entryIds(1, "unsent "));
   });
 
   test("isn't assumed after a push that's still there", async () => {
@@ -633,9 +730,12 @@ describe("the summary", () => {
     await writeRevision(profile, 1, { entries: [entryRow(KEPT)] });
     await createEntries(phone, [OTHER]);
     const error = Error("The push failed");
-    jest
-      .spyOn(profile.firestore, "runTransaction")
-      .mockImplementationOnce(() => Promise.reject(error));
+    aroundEachTransaction(profile, (n, run) => {
+      if (n === 1) {
+        throw error;
+      }
+      return run();
+    });
 
     expect(await syncMelonFire(phone, profile)).toMatchObject({
       fullRead: true,
