@@ -260,6 +260,25 @@ describe.each(PATHS)("a device with an older schema (%s)", (_, sync) => {
     });
   });
 
+  test("doesn't push either if the schema changes while it pulls", async () => {
+    const profile = newProfile();
+    const newer = new Device(1);
+    const older = new Device(1);
+    await newer.add(NOTES, "n1", { title: "one" });
+    await sync(newer.database, profile);
+    newer.update(2);
+    await newer.edit(NOTES, "n1", { color: "red" });
+    await older.add(NOTES, "mine", { title: "mine" });
+    const otherProfile = profileFrom(openClient(), profile.path);
+    // After the profile, which still has the old version
+    beforeEachRead(n => n === 2 && syncMelonFire(newer.database, otherProfile));
+
+    await expect(sync(older.database, profile)).rejects.toBeInstanceOf(
+      OutdatedSchemaError,
+    );
+    expect(await older.unsent(NOTES)).toEqual(["mine"]);
+  });
+
   test("only pulls if that's all it's asked to do", async () => {
     const { profile, older } = await twoDevices();
     await older.edit(NOTES, "n1", { title: "edited" });
