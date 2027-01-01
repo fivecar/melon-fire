@@ -229,8 +229,10 @@ adapter:
 
 - **After its update, a device catches up** with what its old schema had no place for:
   the rows of new tables, and the values of new columns that are empty here. That takes
-  one sync that reads the whole backup, and only if another device has already pushed
-  with a newer schema.
+  one sync that reads the whole backup, like the first one on a new device, and only if
+  another device has already pushed with a newer schema. If the app is closed before
+  it's through, the next sync starts over. Only very large backups take long: about 40
+  seconds for 100,000 rows, in the iOS simulator.
 
 What you have to do:
 
