@@ -17,7 +17,10 @@ import {
 } from "@nozbe/watermelondb/Schema/migrations";
 import { syncMelonFire as syncMelonFire3 } from "melon-fire-3.0.1";
 import { syncMelonFire as syncMelonFire4 } from "melon-fire-4.0.3";
-import { syncMelonFire as syncMelonFire501 } from "melon-fire-5.0.1";
+import {
+  restoreMissingRows as restoreMissingRows501,
+  syncMelonFire as syncMelonFire501,
+} from "melon-fire-5.0.1";
 import {
   getReadState,
   OutdatedSchemaError,
@@ -48,6 +51,7 @@ afterAll(closeClients);
 
 const NOTES = "notes";
 const TAGS = "tags"; // Since version 2
+const DRAFTS = "drafts"; // Only in version 2, but its migrations stay
 const title = { name: "title", type: "string" } as const;
 const color = { name: "color", type: "string" } as const; // Since version 2
 const stars = { name: "stars", type: "number", isOptional: true } as const; // 3
@@ -57,10 +61,11 @@ const TABLES: { [version: number]: Array<ReturnType<typeof tableSchema>> } = {
   2: [
     tableSchema({ name: NOTES, columns: [title, color] }),
     tableSchema({ name: TAGS, columns: [title] }),
+    tableSchema({ name: DRAFTS, columns: [title] }),
   ],
   3: [
     tableSchema({ name: NOTES, columns: [title, color, stars] }),
-    tableSchema({ name: TAGS, columns: [title] }),
+    tableSchema({ name: TAGS, columns: [title, stars] }),
   ],
 };
 const MIGRATIONS = [
@@ -69,11 +74,16 @@ const MIGRATIONS = [
     steps: [
       addColumns({ table: NOTES, columns: [color] }),
       createTable({ name: TAGS, columns: [title] }),
+      createTable({ name: DRAFTS, columns: [title] }),
     ],
   },
   {
     toVersion: 3,
-    steps: [addColumns({ table: NOTES, columns: [stars] })],
+    steps: [
+      addColumns({ table: NOTES, columns: [stars] }),
+      addColumns({ table: TAGS, columns: [stars] }),
+      addColumns({ table: DRAFTS, columns: [stars] }),
+    ],
   },
 ];
 
@@ -503,7 +513,48 @@ describe("after an update that changes the schema", () => {
     },
   );
 
-  // Up to v5, the schema version that it last pulled with isn't known
+  // Up to v5, only the schema version of the very first pull was saved
+  test("a new column of a table that isn't much older is caught up with, too", async () => {
+    const profile = newProfile();
+    const newer = new Device(2);
+    const device = new Device(1);
+    await syncMelonFire501(device.database, profile);
+    await device.add(NOTES, "n1", { title: "one" });
+    await syncMelonFire501(device.database, profile);
+    await syncMelonFire(newer.database, profile);
+    await newer.add(TAGS, "t1", { title: "tag" });
+    await newer.add(TAGS, "t2", { title: "another" });
+    await syncMelonFire(newer.database, profile);
+    device.update(2);
+    await restoreMissingRows501(device.database, profile, {
+      shouldAdd: () => true,
+    });
+    newer.update(3);
+    await newer.edit(TAGS, "t1", { stars: 4 });
+    await syncMelonFire(newer.database, profile);
+    await syncMelonFire501(device.database, profile);
+    expect(Object.keys(await device.rows(TAGS))).toEqual(["t1", "t2"]);
+
+    device.update(3);
+    await syncMelonFire(device.database, profile);
+    await device.edit(TAGS, "t1", { title: "edited" });
+    await syncMelonFire(device.database, profile);
+
+    expect((await device.rows(TAGS)).t1).toEqual({ title: "edited", stars: 4 });
+    expect((await restored(profile, TAGS)).t1).toMatchObject({ stars: 4 });
+  });
+
+  test("a table may be gone, while its migrations are still there", async () => {
+    const { profile, device } = await updatedDevice();
+
+    device.update(3);
+    await syncMelonFire(device.database, profile);
+
+    expect((await device.rows(NOTES)).n1.color).toBe("red");
+    expect(Object.keys(await device.rows(TAGS))).toEqual(["t1"]);
+  });
+
+  // Up to v5, the schema version of the last pull isn't known
   test("what's already here stays, even if the backup lost it", async () => {
     const profile = newProfile();
     const device = new Device(1);

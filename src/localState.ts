@@ -79,7 +79,7 @@ export async function oldestKnownSchemaVersion(
   const lastPulled = await getLastPulledSchemaVersion(database);
 
   // The app may have dropped its oldest migrations, which synchronize() refuses.
-  // Versions before 5.1 only saved the schema version of the very first pull.
+  // Versions before v6 only saved the schema version of the very first pull.
   if (oldest && lastPulled && lastPulled < oldest) {
     await setLastPulledSchemaVersion(database, oldest);
   }
@@ -98,18 +98,22 @@ export function selectNewInSchema(
   migration?: MigrationSyncChanges,
 ): NewInSchema {
   const { tables, columns } = migration ?? { tables: [], columns: [] };
+  // The app may have dropped a table, while the step that created it stays
+  const isInUse = (table: string) => table in olderRows;
 
   return {
     newRows: Object.fromEntries(
-      tables.map(table => [table, olderRows[table] ?? []]),
+      tables.filter(isInUse).map(table => [table, olderRows[table]]),
     ),
     newValues: Object.fromEntries(
-      columns.map(({ table, columns: names }) => [
-        table,
-        withColumns(olderRows[table] ?? [], (_, column) =>
-          names.includes(column as ColumnName),
-        ),
-      ]),
+      columns
+        .filter(({ table }) => isInUse(table))
+        .map(({ table, columns: names }) => [
+          table,
+          withColumns(olderRows[table], (_, column) =>
+            names.includes(column as ColumnName),
+          ),
+        ]),
     ),
   };
 }
@@ -156,10 +160,11 @@ export async function adaptToLocalRows(
 ) {
   await dropDeletionsOfProtectedRows(database, changes);
 
+  const { unsynced, synced } = await splitBySynced(database, newRows);
   const extras = [
     await selectMissing(database, additions),
-    await selectUnsynced(database, newRows),
-    await selectMissingValues(database, newValues),
+    unsynced,
+    await selectMissingValues(database, { ...newValues, ...synced }),
   ];
   extras.forEach(rows =>
     Object.keys(rows).forEach(table => {
@@ -169,32 +174,35 @@ export async function adaptToLocalRows(
 }
 
 /**
- * Those of `newRows` that this device hasn't synced in the meantime. One that was
- * added here, too, is merged with the backup's, as in any other pull.
+ * Whether this device has already synced a row with that id, as versions before v6
+ * may have. One that was only added here, too, is merged with the backup's, as in
+ * any other pull.
  */
-async function selectUnsynced(
+async function splitBySynced(
   database: Database,
-  newRows: TableRows,
-): Promise<TableRows> {
+  rows: TableRows,
+): Promise<{ unsynced: TableRows; synced: TableRows }> {
   const unsynced: TableRows = {};
+  const synced: TableRows = {};
 
-  for (const table of Object.keys(newRows)) {
+  for (const table of Object.keys(rows)) {
     const syncedIds = new Set(
       await database
         .get(table)
         .query(Q.where("_status", Q.notEq("created")))
         .fetchIds(),
     );
-    unsynced[table] = newRows[table].filter(({ id }) => !syncedIds.has(id));
+    unsynced[table] = rows[table].filter(({ id }) => !syncedIds.has(id));
+    synced[table] = rows[table].filter(({ id }) => syncedIds.has(id));
   }
-  return unsynced;
+  return { unsynced, synced };
 }
 
 /**
  * Those of `newValues` whose rows are here without one. WatermelonDB would make a
  * new row of the others. It keeps the columns that a pulled row doesn't have, as
  * well as those that were changed here. A value that's here already stays:
- * versions before 5.1 may have synced it, and lost it in the backup.
+ * versions before v6 may have synced it, and lost it in the backup.
  */
 async function selectMissingValues(
   database: Database,
