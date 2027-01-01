@@ -99,7 +99,6 @@ export async function pullChanges(
       ? MIN_REVISION
       : fromRevision,
     server,
-    fromRevision,
   );
 
   return {
@@ -187,8 +186,7 @@ function nextRevisionKnownTo({
 }
 
 /**
- * Reads from `fromRevision` until there's nothing newer. Batches from
- * `completeFrom` on have to be there, or BackupDamagedError is thrown. A push that lands while
+ * Reads from `fromRevision` until there's nothing newer. A push that lands while
  * we read moves rows to its own revision, out of the range that's being read.
  * They'd be missed if we didn't look again and go on from where we stopped.
  */
@@ -197,7 +195,6 @@ async function readChanges(
   baseDoc: DocumentReference,
   fromRevision: number,
   server: ServerState,
-  completeFrom: number,
 ): Promise<{
   latest: LatestChanges;
   nextRevision: number;
@@ -212,7 +209,7 @@ async function readChanges(
   // At least once: `server` may be outdated, and only what the server confirms
   // proves that there's nothing newer. Apps delete rows because of that.
   do {
-    await readRevisions(baseDoc, start, current, latest, completeFrom);
+    await readRevisions(baseDoc, start, current, latest);
     start = current.nextRevision;
     current = await confirmServerState(baseDoc, start);
   } while (start < current.nextRevision);
@@ -228,7 +225,6 @@ async function readRevisions(
   fromRevision: number,
   { nextRevision, batchTokens }: ServerState,
   latest: LatestChanges,
-  completeFrom: number,
 ) {
   let start = fromRevision;
 
@@ -236,13 +232,7 @@ async function readRevisions(
     let end = start + 1; // Exclusive
 
     if (start in batchTokens) {
-      await readBatch(
-        baseDoc,
-        batchTokens[start],
-        start,
-        latest,
-        start >= completeFrom,
-      );
+      await readBatch(baseDoc, batchTokens[start], start, latest);
     } else {
       while (end < nextRevision && !(end in batchTokens)) {
         end++;
@@ -261,7 +251,6 @@ async function readBatch(
   token: string,
   revision: number,
   latest: LatestChanges,
-  isRequired: boolean,
 ) {
   const batchDoc = doc(collection(baseDoc, BATCH_COLLECTION), token);
   const [batchSnap] = await Promise.all([
@@ -272,10 +261,7 @@ async function readBatch(
   // It's published together with its token, so this backup is damaged. Going on
   // would skip the batch's deletions for good.
   if (!batchSnap.exists()) {
-    if (isRequired) {
-      throw new BackupDamagedError(revision, token);
-    }
-    return; // This device has had them, and would never sync again if we threw
+    throw new BackupDamagedError(revision, token);
   }
   keepDeletions(latest, revision, (batchSnap.data() as MelonBatchDoc).deletes);
 }

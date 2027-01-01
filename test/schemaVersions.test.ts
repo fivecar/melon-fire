@@ -22,6 +22,7 @@ import {
   syncMelonFire as syncMelonFire501,
 } from "melon-fire-5.0.1";
 import {
+  BackupDamagedError,
   getReadState,
   OutdatedSchemaError,
   restoreMissingRows,
@@ -540,22 +541,25 @@ describe("after an update that changes the schema", () => {
     expect((await restored(profile, TAGS)).t1).toMatchObject({ stars: 4 });
   });
 
-  test("a batch may be missing that was pulled before", async () => {
+  // Going on would leave its values empty here, and the next edit would push that
+  test("nothing goes on if an old batch is missing", async () => {
     const profile = newProfile();
     const newer = new Device(2);
     const device = new Device(1);
     await newer.add(NOTES, "n1", { title: "one", color: "red" });
     await staged(newer.database, profile);
-    await newer.add(NOTES, "n2", { title: "two", color: "blue" });
-    await syncMelonFire(newer.database, profile);
     await syncMelonFire(device.database, profile);
     const { melonBatchTokens } = (await profile.get()).data();
     await profile.collection("melonBatches").doc(melonBatchTokens[1]).delete();
 
     device.update(2);
-    await syncMelonFire(device.database, profile);
+    await device.edit(NOTES, "n1", { title: "edited" });
 
-    expect((await device.rows(NOTES)).n2.color).toBe("blue");
+    await expect(
+      syncMelonFire(device.database, profile),
+    ).rejects.toBeInstanceOf(BackupDamagedError);
+    await syncMelonFire(newer.database, profile);
+    expect((await newer.rows(NOTES)).n1.color).toBe("red");
   });
 
   test("a table may be gone, while its migrations are still there", async () => {
@@ -779,10 +783,12 @@ describe("with versions that don't know about schemas", () => {
         await syncMelonFire(newer.database, profile);
         newer.update(2);
         await newer.edit(NOTES, "n1", { color: "red" });
+        await newer.add(NOTES, "both", { title: "both", color: "blue" });
         await syncMelonFire(newer.database, profile);
         await profile.update({ unrelated: true });
 
         await older.edit(NOTES, "n1", { title: "too old" });
+        await older.add(NOTES, "both", { title: "both" });
         await expect(old(older.database, profile)).rejects.toMatchObject({
           code: expect.stringContaining("permission-denied"),
         });
@@ -794,9 +800,9 @@ describe("with versions that don't know about schemas", () => {
         // Nothing is lost: it goes with the first push after the update
         older.update(2);
         await syncMelonFire(older.database, profile);
-        expect((await restored(profile, NOTES)).n1).toMatchObject({
-          title: "too old",
-          color: "red",
+        expect(await restored(profile, NOTES)).toMatchObject({
+          n1: { title: "too old", color: "red" },
+          both: { title: "both", color: "blue" },
         });
       },
     );

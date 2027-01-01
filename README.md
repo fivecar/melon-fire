@@ -93,7 +93,8 @@ allow update: if isOwner() && keepsBackupOrder();
 What's stored hasn't changed otherwise, and v3 to v6 can share a backup. The first sync
 with v6 reads the whole backup on devices that first synced with an older schema than
 they have now: earlier versions didn't save what would tell whether they've missed
-something.
+something. If a document in `melonBatches` is gone, that sync throws a
+`BackupDamagedError` and the device doesn't push any more, where v5 went on.
 
 ### Upgrading to v5.0: breaking changes
 
