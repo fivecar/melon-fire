@@ -94,7 +94,7 @@ class Device {
   constructor(
     public version: number,
     private readonly file = temporaryDatabaseFile(),
-    private readonly oldestMigration: number | null = 2,
+    private readonly steps: number[] | null = [2, 3], // Its app's migrations
   ) {
     this.database = this.open();
   }
@@ -107,12 +107,11 @@ class Device {
           version: this.version,
           tables: TABLES[this.version],
         }),
-        migrations: this.oldestMigration
+        migrations: this.steps
           ? schemaMigrations({
               migrations: MIGRATIONS.filter(
                 ({ toVersion }) =>
-                  toVersion <= this.version &&
-                  toVersion >= this.oldestMigration!,
+                  toVersion <= this.version && this.steps!.includes(toVersion),
               ),
             })
           : undefined,
@@ -488,30 +487,27 @@ describe("after an update that changes the schema", () => {
   });
 
   // WatermelonDB empties the database then, unsent rows included
-  test.each<[string, number | null]>([
+  test.each<[string, number[] | null]>([
     ["no migrations", null],
-    ["dropped the migration that it needs", 3],
-  ])(
-    "a device isn't held back if the app has %s",
-    async (_, oldestMigration) => {
-      const profile = newProfile();
-      const newer = new Device(3, undefined, oldestMigration);
-      const device = new Device(1); // Its app doesn't know that yet
-      await newer.add(NOTES, "n1", { title: "one", color: "red" });
-      await syncMelonFire(newer.database, profile);
-      await syncMelonFire(device.database, profile);
-      await device.add(NOTES, "n2", { title: "two" });
+    ["dropped the migration that it needs", [3]],
+  ])("a device isn't held back if the app has %s", async (_, steps) => {
+    const profile = newProfile();
+    const newer = new Device(3, undefined, steps);
+    const device = new Device(1); // Its app doesn't know that yet
+    await newer.add(NOTES, "n1", { title: "one", color: "red" });
+    await syncMelonFire(newer.database, profile);
+    await syncMelonFire(device.database, profile);
+    await device.add(NOTES, "n2", { title: "two" });
 
-      await syncMelonFire(device.database, profile);
+    await syncMelonFire(device.database, profile);
 
-      expect(Object.keys(await restored(profile, NOTES))).toEqual(["n1", "n2"]);
-      // And devices that can be migrated still are
-      expect((await profile.get()).data().melonSchema).toMatchObject({
-        version: 3,
-        revision: 2,
-      });
-    },
-  );
+    expect(Object.keys(await restored(profile, NOTES))).toEqual(["n1", "n2"]);
+    // And devices that can be migrated still are
+    expect((await profile.get()).data().melonSchema).toMatchObject({
+      version: 3,
+      revision: 2,
+    });
+  });
 
   // Up to v5, only the schema version of the very first pull was saved
   test("a new column of a table that isn't much older is caught up with, too", async () => {
@@ -542,6 +538,24 @@ describe("after an update that changes the schema", () => {
 
     expect((await device.rows(TAGS)).t1).toEqual({ title: "edited", stars: 4 });
     expect((await restored(profile, TAGS)).t1).toMatchObject({ stars: 4 });
+  });
+
+  test("a batch may be missing that was pulled before", async () => {
+    const profile = newProfile();
+    const newer = new Device(2);
+    const device = new Device(1);
+    await newer.add(NOTES, "n1", { title: "one", color: "red" });
+    await staged(newer.database, profile);
+    await newer.add(NOTES, "n2", { title: "two", color: "blue" });
+    await syncMelonFire(newer.database, profile);
+    await syncMelonFire(device.database, profile);
+    const { melonBatchTokens } = (await profile.get()).data();
+    await profile.collection("melonBatches").doc(melonBatchTokens[1]).delete();
+
+    device.update(2);
+    await syncMelonFire(device.database, profile);
+
+    expect((await device.rows(NOTES)).n2.color).toBe("blue");
   });
 
   test("a table may be gone, while its migrations are still there", async () => {
@@ -635,7 +649,7 @@ describe("after an update that changes the schema", () => {
     await syncMelonFire501(before.database, profile);
     killDatabase(before.database);
 
-    const device = new Device(3, file, 3);
+    const device = new Device(3, file, [3]);
 
     await expect(
       syncMelonFire(device.database, profile),
