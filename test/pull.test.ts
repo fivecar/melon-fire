@@ -712,6 +712,7 @@ describe("the summary", () => {
       fullRead: true,
       pulledRows: 2,
       push: NOTHING_SENT,
+      isSchemaOutdated: false,
     });
 
     await writeRevision(profile, 3, { entries: [entryRow(entryId("new"))] });

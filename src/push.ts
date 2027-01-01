@@ -11,17 +11,19 @@ import {
   runTransaction,
   Transaction,
 } from "@react-native-firebase/firestore";
-import { RevisionMovedError } from "./errors";
+import { OutdatedSchemaError, RevisionMovedError } from "./errors";
 import {
   BATCH_COLLECTION,
   DELETE_COLLECTION,
   DeleteRecord,
   documentBytes,
+  isOutdated,
   MelonBatchDoc,
   MelonFireBaseDoc,
   MelonSchema,
   ServerState,
   serverStateFrom,
+  StoredSchema,
   stringBytes,
   TableDeletes,
   toStoredRow,
@@ -131,7 +133,8 @@ export class PushDeferred extends Error {
 }
 
 export interface PushArgs extends SyncPushArgs {
-  schemaVersion: number; // This device's
+  schema: MelonSchema; // This device's
+  backupSchema?: MelonSchema; // As of the pull, which is when `changes` were new
 }
 
 interface PushResult {
@@ -157,7 +160,8 @@ interface Upload {
   path: "transaction" | "staged";
   baseDoc: DocumentReference;
   revision: number;
-  schemaVersion: number;
+  schema: MelonSchema;
+  backupSchema?: MelonSchema;
   rows: RowToPush[];
   deletions: DeletionList[];
   leftOver: DeletionList[]; // Deletions that this push can't hold
@@ -190,7 +194,7 @@ is taken out of them, or none would ever be marked.
 */
 export async function pushChanges(
   baseDoc: DocumentReference,
-  { changes, lastPulledAt, schemaVersion }: PushArgs,
+  { changes, lastPulledAt, schema, backupSchema }: PushArgs,
   options: SyncOptions = {},
   customLimits: Partial<PushLimits> = {}, // For tests
 ): Promise<PushResult> {
@@ -200,7 +204,8 @@ export async function pushChanges(
     path: "transaction",
     baseDoc,
     revision: lastPulledAt,
-    schemaVersion,
+    schema,
+    backupSchema,
     rows: listRows(baseDoc, changes),
     deletions,
     leftOver: [],
@@ -337,7 +342,27 @@ async function assertShouldPush(upload: Upload, { shouldPush }: SyncOptions) {
   if (shouldPush && !(await shouldPush(attemptOf(upload)))) {
     throw new PushDeferred({ ...summaryOf(upload), deferred: true });
   }
+  // Checking it as of the pull is enough: another device can only change it along
+  // with the revision, which our transaction notices.
+  if (isOutdated(upload.schema, upload.backupSchema)) {
+    throw new OutdatedSchemaError(
+      upload.backupSchema!.version,
+      upload.schema.version,
+    );
+  }
 }
+
+/** What to store with a push. It never goes back to an older version. */
+const schemaToStore = ({
+  schema,
+  backupSchema,
+  revision,
+}: Upload): StoredSchema => ({
+  ...(backupSchema && backupSchema.version > schema.version
+    ? backupSchema
+    : schema),
+  revision,
+});
 
 function fitsTransaction(upload: Upload, limits: PushLimits) {
   const { rows, bytes } = attemptOf(upload);
@@ -363,7 +388,7 @@ const isWorthStaging = (err: any, upload: Upload, limits: PushLimits) =>
 
 /** Requires that the upload fits, see fitsTransaction(). */
 async function pushInTransaction(upload: Upload, limits: PushLimits) {
-  const { baseDoc, revision, schemaVersion, rows, deletions } = upload;
+  const { baseDoc, revision, rows, deletions } = upload;
 
   await runTransaction(
     baseDoc.firestore,
@@ -379,7 +404,7 @@ async function pushInTransaction(upload: Upload, limits: PushLimits) {
       const updatedBase: Omit<MelonFireBaseDoc, "melonBatchTokens"> = {
         melonLatestRevision: revision,
         melonLatestDate: new Date().toISOString(),
-        melonSchema: { version: schemaVersion, revision },
+        melonSchema: schemaToStore(upload),
       };
       // Merging to not overwrite any batch tokens.
       trans.set(baseDoc, updatedBase, { merge: true });
@@ -417,10 +442,11 @@ If we fail, what we've staged stays. All we know then is that we got no answer:
 the batch may have been published, and cleaning up would delete a live one.
 */
 async function pushStaged(
-  { baseDoc, revision, schemaVersion, rows, deletions }: Upload,
+  upload: Upload,
   limits: PushLimits,
   onStaged?: SyncOptions["onStaged"],
 ) {
+  const { baseDoc, revision, rows, deletions } = upload;
   const batchDoc = doc(collection(baseDoc, BATCH_COLLECTION));
   let stagedRows = 0;
 
@@ -437,7 +463,7 @@ async function pushStaged(
   await publish(
     baseDoc,
     batchDoc,
-    { version: schemaVersion, revision },
+    schemaToStore(upload),
     deletions[0]?.deletes ?? {},
   );
 }
@@ -470,7 +496,7 @@ function groupRows(
 async function publish(
   baseDoc: DocumentReference,
   batchDoc: DocumentReference,
-  schema: MelonSchema,
+  schema: StoredSchema,
   deletes: TableDeletes,
 ) {
   const { revision } = schema;

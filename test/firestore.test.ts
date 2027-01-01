@@ -50,7 +50,7 @@ describe("Melon Fire", () => {
         },
       },
       lastPulledAt: 1,
-      schemaVersion: 1,
+      schema: { version: 1, migratesFrom: 1 },
     });
 
     const entries = await getDocs(collection(profile, "entries"));
@@ -72,7 +72,7 @@ describe("Melon Fire", () => {
         },
       },
       lastPulledAt: 1,
-      schemaVersion: 1,
+      schema: { version: 1, migratesFrom: 1 },
     });
     const res = await pullChanges(["entries"], profile, { lastPulledAt: null });
 
@@ -99,7 +99,7 @@ describe("Melon Fire", () => {
         },
       },
       lastPulledAt: 1,
-      schemaVersion: 1,
+      schema: { version: 1, migratesFrom: 1 },
     });
     await pushChanges(profile, {
       changes: {
@@ -110,7 +110,7 @@ describe("Melon Fire", () => {
         },
       },
       lastPulledAt: 2,
-      schemaVersion: 1,
+      schema: { version: 1, migratesFrom: 1 },
     });
 
     const res = await pullChanges(["entries"], profile, { lastPulledAt: null });
@@ -138,7 +138,7 @@ describe("Melon Fire", () => {
         },
       },
       lastPulledAt: 1,
-      schemaVersion: 1,
+      schema: { version: 1, migratesFrom: 1 },
     });
     await pushChanges(profile, {
       changes: {
@@ -149,7 +149,7 @@ describe("Melon Fire", () => {
         },
       },
       lastPulledAt: 2,
-      schemaVersion: 1,
+      schema: { version: 1, migratesFrom: 1 },
     });
 
     const res = await pullChanges(["entries"], profile, { lastPulledAt: 3 });
@@ -172,7 +172,7 @@ describe("Melon Fire", () => {
         },
       },
       lastPulledAt: 1,
-      schemaVersion: 1,
+      schema: { version: 1, migratesFrom: 1 },
     });
     await pushChanges(profile, {
       changes: {
@@ -183,7 +183,7 @@ describe("Melon Fire", () => {
         },
       },
       lastPulledAt: 2,
-      schemaVersion: 1,
+      schema: { version: 1, migratesFrom: 1 },
     });
 
     const res = await pullChanges(["entries"], profile, { lastPulledAt: null });
@@ -214,7 +214,7 @@ describe("Melon Fire", () => {
         },
       },
       lastPulledAt: 1,
-      schemaVersion: 1,
+      schema: { version: 1, migratesFrom: 1 },
     });
 
     const batches = await getDocs(collection(profile, "melonBatches"));
@@ -250,7 +250,7 @@ describe("Melon Fire", () => {
         },
       },
       lastPulledAt: 1,
-      schemaVersion: 1,
+      schema: { version: 1, migratesFrom: 1 },
     });
     await pushChanges(profile, {
       changes: {
@@ -261,7 +261,7 @@ describe("Melon Fire", () => {
         },
       },
       lastPulledAt: 2,
-      schemaVersion: 1,
+      schema: { version: 1, migratesFrom: 1 },
     });
 
     const res = await pullChanges(["entries"], profile, { lastPulledAt: null });
@@ -294,7 +294,7 @@ describe("Melon Fire", () => {
         },
       },
       lastPulledAt: 1,
-      schemaVersion: 1,
+      schema: { version: 1, migratesFrom: 1 },
     });
 
     const mid = await pullChanges(["entries"], profile, { lastPulledAt: null });
@@ -312,7 +312,7 @@ describe("Melon Fire", () => {
         },
       },
       lastPulledAt: mid.timestamp,
-      schemaVersion: 1,
+      schema: { version: 1, migratesFrom: 1 },
     });
 
     const dels = await getDocs(collection(profile, "melonDeletes"));
@@ -366,7 +366,7 @@ describe("Melon Fire", () => {
         },
       },
       lastPulledAt: 1,
-      schemaVersion: 1,
+      schema: { version: 1, migratesFrom: 1 },
     });
     const res = await pullChanges(["entries"], profile, { lastPulledAt: 1 });
 

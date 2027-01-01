@@ -19,6 +19,7 @@ import {
   DELETE_COLLECTION,
   DeleteRecord,
   MelonBatchDoc,
+  MelonSchema,
   MIN_REVISION,
   removeMelonFields,
   removeWatermelonInternals,
@@ -57,7 +58,7 @@ export interface PulledChanges {
   olderRows: TableRows;
   timestamp: number;
   isFullRead: boolean;
-  schemaVersion?: number; // The latest that the backup was pushed with
+  schema?: MelonSchema; // The latest that the backup was pushed with
 }
 
 /*
@@ -91,7 +92,7 @@ export async function pullChanges(
   const { migration } = saved;
   const server = await readServerState(baseDoc, nextRevisionKnownTo(saved));
 
-  const { latest, nextRevision, schemaVersion } = await readChanges(
+  const { latest, nextRevision, schema } = await readChanges(
     tables,
     baseDoc,
     migration && mayHoldMoreThan(migration, server)
@@ -104,7 +105,7 @@ export async function pullChanges(
     ...splitAtPosition(latest, saved.lastPulledAt ?? MIN_REVISION),
     timestamp: nextRevision,
     isFullRead: fromRevision === MIN_REVISION,
-    schemaVersion,
+    schema,
   };
 }
 
@@ -115,8 +116,8 @@ export async function pullChanges(
  */
 const mayHoldMoreThan = (
   { from }: NonNullable<MigrationSyncChanges>,
-  { schemaVersion }: ServerState,
-) => schemaVersion === undefined || schemaVersion > from;
+  { schema }: ServerState,
+) => !schema || schema.version > from;
 
 /**
  * Reads the backup's state for the start of a pull: `minNextRevision` or beyond.
@@ -197,7 +198,7 @@ async function readChanges(
 ): Promise<{
   latest: LatestChanges;
   nextRevision: number;
-  schemaVersion?: number;
+  schema?: MelonSchema;
 }> {
   const latest: LatestChanges = new Map(
     tables.map(table => [table, new Map()]),
@@ -213,7 +214,7 @@ async function readChanges(
     current = await confirmServerState(baseDoc, start);
   } while (start < current.nextRevision);
 
-  return { latest, nextRevision: start, schemaVersion: current.schemaVersion };
+  return { latest, nextRevision: start, schema: current.schema };
 }
 
 // It's much faster to pull changes over multiple revisions when they're

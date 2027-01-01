@@ -86,15 +86,17 @@ export async function oldestKnownSchemaVersion(
   return oldest;
 }
 
-/**
- * What `olderRows` have that this device's schema had no place for when it
- * pulled them: the rows of new tables, and the values of new columns, as rows
- * that have only those.
- */
+/** What a device's schema had no place for when it pulled. */
+export interface NewInSchema {
+  newRows: TableRows; // Of new tables
+  newValues: TableRows; // Rows with only their id and their new columns
+}
+
+/** Picks from `olderRows` what `migration` has made a place for. */
 export function selectNewInSchema(
   olderRows: TableRows,
   migration?: MigrationSyncChanges,
-): { newRows: TableRows; newValues: TableRows } {
+): NewInSchema {
   const { tables, columns } = migration ?? { tables: [], columns: [] };
 
   return {
@@ -150,17 +152,42 @@ export async function adaptToLocalRows(
   database: Database,
   changes: SyncDatabaseChangeSet,
   additions: TableRows,
-  newValues: TableRows,
+  { newRows, newValues }: NewInSchema,
 ) {
   await dropDeletionsOfProtectedRows(database, changes);
 
-  const missing = await selectMissing(database, additions);
-  const missingValues = await selectMissingValues(database, newValues);
-  [missing, missingValues].forEach(rows =>
+  const extras = [
+    await selectMissing(database, additions),
+    await selectUnsynced(database, newRows),
+    await selectMissingValues(database, newValues),
+  ];
+  extras.forEach(rows =>
     Object.keys(rows).forEach(table => {
       changes[table].updated = changes[table].updated.concat(rows[table]);
     }),
   );
+}
+
+/**
+ * Those of `newRows` that this device hasn't synced in the meantime. One that was
+ * added here, too, is merged with the backup's, as in any other pull.
+ */
+async function selectUnsynced(
+  database: Database,
+  newRows: TableRows,
+): Promise<TableRows> {
+  const unsynced: TableRows = {};
+
+  for (const table of Object.keys(newRows)) {
+    const syncedIds = new Set(
+      await database
+        .get(table)
+        .query(Q.where("_status", Q.notEq("created")))
+        .fetchIds(),
+    );
+    unsynced[table] = newRows[table].filter(({ id }) => !syncedIds.has(id));
+  }
+  return unsynced;
 }
 
 /**
@@ -179,7 +206,7 @@ async function selectMissingValues(
     if (newValues[table].length) {
       const rows: DirtyRaw[] = await database
         .get(table)
-        .query(Q.where("_status", Q.notIn(PROTECTED_STATUSES)))
+        .query()
         .unsafeFetchRaw();
       const held = new Map(rows.map(row => [row.id, row]));
 

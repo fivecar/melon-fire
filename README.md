@@ -81,6 +81,20 @@ allow read, create: if isOwner();
 allow update: if isOwner() && keepsBackupOrder();
 ```
 
+### Upgrading to v6.0: breaking changes
+
+- MelonFire writes one more field into your sync doc, `melonSchema`. **If your security
+  rules list the fields that may be written, allow it before you ship v6 to anyone**, or
+  every push is refused.
+- A device whose database schema is older than that of another device that has pushed
+  with v6 doesn't push any more until its app is updated. `syncMelonFire` throws an
+  `OutdatedSchemaError`. See [Changing your schema](#schema).
+
+What's stored hasn't changed otherwise, and v3 to v6 can share a backup. The first sync
+with v6 reads the whole backup on devices that first synced with an older schema than
+they have now: earlier versions didn't save what would tell whether they've missed
+something.
+
 ### Upgrading to v5.0: breaking changes
 
 #### 1. Deploy a security rule first
@@ -162,7 +176,7 @@ const summary = await syncMelonFire(db, syncDocRef, {
   // Which deletions to send first if there are too many for one push
   deletionOrder: ["comments", "posts"],
 });
-// { fullRead, pulledRows, push: { path, deferred, rows, bytes, revision, deletionsLeft }, retriedAfter }
+// { fullRead, pulledRows, push: { path, deferred, rows, bytes, revision, deletionsLeft }, isSchemaOutdated, retriedAfter }
 ```
 
 How long an upload that's too large for one transaction takes depends mostly on how
@@ -190,61 +204,80 @@ sync sends more of them.
 ### <a name="schema"></a>Changing your schema
 
 When you add a column or a table, some people will have updated your app on one device
-and not yet on another. Since v5.1, MelonFire handles that if you pass your
+and not yet on another. Since v6, MelonFire handles that if you pass your
 [migrations](https://watermelondb.dev/docs/Advanced/Migrations) to WatermelonDB's
 adapter:
 
 - **A device with an older schema than the backup pulls, but doesn't push.** It would
   empty the new columns of every row it sends. `syncMelonFire` throws an
-  `OutdatedSchemaError` if there was something to push. Nothing is lost: the rows stay
-  unsent, and go with the first sync after the app's update. That's what you may want
-  to tell people:
+  `OutdatedSchemaError` if there was something to push. The rows stay unsent, and go
+  with the first sync after the app's update. That's what you may want to tell people:
 
   ```Typescript
+  import { OutdatedSchemaError, syncMelonFire } from "melon-fire";
+
   try {
     await syncMelonFire(db, syncDocRef);
   } catch (err) {
-    if (err instanceof OutdatedSchemaError) {
-      // "Update the app on this device to go on backing up"
+    if (!(err instanceof OutdatedSchemaError)) {
+      throw err;
     }
+    // "Update the app on this device to go on backing up"
   }
   ```
 
 - **After its update, a device catches up** with what its old schema had no place for:
-  the rows of new tables, and the values of new columns. That takes one sync that
-  reads the whole backup, and only if another device has already pushed with a newer
-  schema.
+  the rows of new tables, and the values of new columns that are empty here. That takes
+  one sync that reads the whole backup, and only if another device has already pushed
+  with a newer schema.
 
-This works by version number, so any new schema version holds back the devices that
-don't have it yet, even if it only adds a table. If you release on several stores, or
-have beta testers, a device may have to wait until its update is out.
+What you need to know:
 
-What it can't do:
+- **Keep the migrations from every version that people may still have.** WatermelonDB
+  empties a database that it can't migrate, unsent rows included. So a device for which
+  the new version has no migration isn't held back: it pushes as it did before v6. And
+  a device that was migrated, but last synced before your oldest migration, catches up
+  only with the later ones.
+- **Use one numbering for everything that shares a sync doc, and never go back.** A web
+  app that counts its schema versions differently, or a release that you've rolled back,
+  couldn't push any more.
+- Any new schema version holds back the devices that don't have it yet, even if it only
+  adds a table. If you release on several stores, or have beta testers, a device may have
+  to wait until its update is out.
+- If a migration step, or your app at its start, fills a new column with something else
+  than `null`, `""`, `0` or `false`, that value stays, and the next change of the row
+  pushes it.
+- What a device holds back is as old as it is, like the changes of a device that was
+  offline for weeks. Once it's pushed, it replaces what others have changed in the same
+  columns since, and its deletions win.
+- So don't let your app delete rows by itself on an outdated device, for example to empty
+  a trash after each sync. Another device may put them back before the deletion is
+  pushed. The summary that `syncMelonFire` resolves to has `isSchemaOutdated` for that.
+- Columns and tables that you add with `unsafeExecuteSql` aren't caught up with, because
+  the migration doesn't say what they are.
 
-- Versions before 5.1 don't look at schema versions. They push whatever their schema is,
-  and empty the new columns. So ship 5.1 some time before you change your schema. If old
-  versions are still around by then, add this rule with the number of that first
-  new schema version. It refuses their pushes, but only to people who have pushed from
-  that schema version or a later one:
+**Versions before v6 don't look at schema versions.** They push whatever their schema
+is, and empty the new columns. So ship v6 some time before you change your schema. If
+old versions are still around by then, and you have migrations, you can add this rule
+with the number of that first new schema version. It refuses their pushes, but only to
+people who have pushed from that schema version or a later one:
 
-  ```
-  function knowsSchema() {
-    let before = resource.data.get("melonSchema", {});
-    let after = request.resource.data;
-    return before.get("version", 0) < 7 // <- your number
-      || after.get("melonLatestRevision", 0)
-        == resource.data.get("melonLatestRevision", 0)
-      || after.melonSchema.revision == after.melonLatestRevision;
-  }
-  allow update: if /* your other conditions && */ knowsSchema();
-  ```
+```
+function knowsSchema() {
+  let before = resource.data.get("melonSchema", {});
+  let after = request.resource.data;
+  return before.get("version", 0) < 7 // <- your number
+    || after.get("melonLatestRevision", 0)
+      == resource.data.get("melonLatestRevision", 0)
+    || after.melonSchema.revision == after.melonLatestRevision;
+}
+allow update: if /* your other conditions && */ knowsSchema();
+```
 
-  An old version's sync then fails with Firestore's `permission-denied` until the app is
-  updated. Its changes stay on the device.
-- If a migration step fills a new column with something else than `null`, `""`, `0` or
-  `false`, that value stays, and the next change of the row pushes it. The same goes for
-  columns you add with `unsafeExecuteSql`: MelonFire doesn't know about them, so they
-  aren't caught up with.
+An old version's sync then fails with Firestore's `permission-denied` until the app is
+updated, and its changes stay on the device. If there are 500 or more, it uploads them
+into `melonBatches` at each sync before it's refused, and they stay there: with one sync
+per hour, that can be tens of thousands of writes a day for one device.
 
 ### Note for Upgraders to v2.0+
 We now use a named export for `syncMelonFire`, which was needed because `microbundle` doesn't support having both a default export and a named export. So you'll now need to `import { syncMelonFire } from "melon-fire"` instead.

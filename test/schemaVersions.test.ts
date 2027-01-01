@@ -84,7 +84,7 @@ class Device {
   constructor(
     public version: number,
     private readonly file = temporaryDatabaseFile(),
-    private readonly oldestMigration = 2,
+    private readonly oldestMigration: number | null = 2,
   ) {
     this.database = this.open();
   }
@@ -97,12 +97,15 @@ class Device {
           version: this.version,
           tables: TABLES[this.version],
         }),
-        migrations: schemaMigrations({
-          migrations: MIGRATIONS.filter(
-            ({ toVersion }) =>
-              toVersion <= this.version && toVersion >= this.oldestMigration,
-          ),
-        }),
+        migrations: this.oldestMigration
+          ? schemaMigrations({
+              migrations: MIGRATIONS.filter(
+                ({ toVersion }) =>
+                  toVersion <= this.version &&
+                  toVersion >= this.oldestMigration!,
+              ),
+            })
+          : undefined,
       }),
       modelClasses: TABLES[this.version].map(
         ({ name }) =>
@@ -257,10 +260,64 @@ describe.each(PATHS)("a device with an older schema (%s)", (_, sync) => {
     });
   });
 
-  test("has no error as long as it has nothing to push", async () => {
+  test("only pulls if that's all it's asked to do", async () => {
     const { profile, older } = await twoDevices();
+    await older.edit(NOTES, "n1", { title: "edited" });
 
-    await expect(sync(older.database, profile)).resolves.toBeDefined();
+    const { push } = await syncMelonFire(older.database, profile, {
+      shouldPush: () => false,
+    });
+
+    expect(push.deferred).toBe(true);
+  });
+
+  test("has no error as long as it has nothing to push, but tells", async () => {
+    const { profile, newer, older } = await twoDevices();
+
+    await expect(sync(older.database, profile)).resolves.toMatchObject({
+      isSchemaOutdated: true,
+    });
+    await expect(sync(newer.database, profile)).resolves.toMatchObject({
+      isSchemaOutdated: false,
+    });
+  });
+
+  describe("adds a row that the newer one has added, too", () => {
+    async function sameRow() {
+      const devices = await twoDevices();
+      const { profile, newer, older } = devices;
+      await older.add(NOTES, "n3", { title: "three" });
+      await newer.add(NOTES, "n3", { title: "three", color: "green" });
+      await sync(newer.database, profile);
+      await expect(sync(older.database, profile)).rejects.toThrow();
+      return devices;
+    }
+
+    test("and its column isn't emptied after the update", async () => {
+      const { profile, newer, older } = await sameRow();
+
+      older.update(2);
+      await sync(older.database, profile);
+      await sync(newer.database, profile);
+
+      const expected = { title: "three", color: "green" };
+      expect((await older.rows(NOTES)).n3).toEqual(expected);
+      expect((await newer.rows(NOTES)).n3).toEqual(expected);
+      expect((await restored(profile, NOTES)).n3).toMatchObject(expected);
+    });
+
+    test("and it doesn't come back if it's deleted there", async () => {
+      const { profile, newer, older } = await sameRow();
+      await newer.remove(NOTES, "n3");
+      await sync(newer.database, profile);
+      await sync(older.database, profile);
+
+      older.update(2);
+      await sync(older.database, profile);
+
+      expect(Object.keys(await older.rows(NOTES))).toEqual(["n1", "n2"]);
+      expect(Object.keys(await restored(profile, NOTES))).toEqual(["n1", "n2"]);
+    });
   });
 
   test("sends what it held back after its update, and no column gets lost", async () => {
@@ -333,38 +390,118 @@ describe("after an update that changes the schema", () => {
     return { profile, newer, device };
   }
 
-  test("a value set on this device before the sync wins", async () => {
+  test("a value set on this device before the sync wins, also an empty one", async () => {
     const { profile, newer, device } = await updatedDevice();
     await device.edit(NOTES, "n1", { color: "green" });
-    await device.lose(NOTES, "n2");
-    await device.add(NOTES, "n2", { title: "added again", color: "" });
+    await device.edit(NOTES, "n2", { color: "any" });
+    await device.edit(NOTES, "n2", { color: "" });
 
     await syncMelonFire(device.database, profile);
     await syncMelonFire(newer.database, profile);
 
     const expected = {
       n1: { title: "one", color: "green" },
-      n2: { title: "added again", color: "" },
+      n2: { title: "two", color: "" },
     };
     expect(await device.rows(NOTES)).toEqual(expected);
     expect(await newer.rows(NOTES)).toEqual(expected);
   });
 
-  test("a value that's already here stays, even if the backup lost it", async () => {
+  test("a row of a new table that was added here, too, is merged", async () => {
+    const { profile, newer, device } = await updatedDevice();
+    await device.add(TAGS, "t1", { title: "default" });
+
+    await syncMelonFire(device.database, profile);
+    await syncMelonFire(newer.database, profile);
+
+    expect(await device.rows(TAGS)).toEqual({ t1: { title: "tag" } });
+    expect(await newer.rows(TAGS)).toEqual({ t1: { title: "tag" } });
+  });
+
+  test("a deletion before the first sync stays one", async () => {
+    const { profile, device } = await updatedDevice();
+    await device.remove(NOTES, "n1");
+    await device.add(TAGS, "t1", { title: "default" });
+    await device.remove(TAGS, "t1");
+
+    await syncMelonFire(device.database, profile);
+
+    expect(Object.keys(await device.rows(NOTES))).toEqual(["n2"]);
+    expect(Object.keys(await restored(profile, NOTES))).toEqual(["n2"]);
+    expect(await device.rows(TAGS)).toEqual({});
+  });
+
+  test("rows whose push was never confirmed get their new columns, too", async () => {
+    const profile = newProfile();
+    const newer = new Device(2);
+    const device = new Device(1);
+    await syncMelonFire(device.database, profile);
+    await device.add(NOTES, "n1", { title: "one" });
+    const ownProfile = profileFrom(openClient(), profile.path);
+    aroundEachTransaction(ownProfile, async (_n, run) => {
+      await run();
+      throw Error("The answer was lost");
+    });
+    await expect(syncMelonFire(device.database, ownProfile)).rejects.toThrow();
+    expect(await device.unsent(NOTES)).toEqual(["n1"]);
+
+    await syncMelonFire(newer.database, profile);
+    await newer.edit(NOTES, "n1", { color: "red" });
+    await syncMelonFire(newer.database, profile);
+    await expect(
+      syncMelonFire(device.database, profile),
+    ).rejects.toBeInstanceOf(OutdatedSchemaError);
+    device.update(2);
+    await syncMelonFire(device.database, profile);
+
+    expect((await device.rows(NOTES)).n1.color).toBe("red");
+    expect((await restored(profile, NOTES)).n1.color).toBe("red");
+  });
+
+  // WatermelonDB empties the database then, unsent rows included
+  test.each<[string, number | null]>([
+    ["no migrations", null],
+    ["dropped the migration that it needs", 3],
+  ])(
+    "a device isn't held back if the app has %s",
+    async (_, oldestMigration) => {
+      const profile = newProfile();
+      const newer = new Device(3, undefined, oldestMigration);
+      const device = new Device(1); // Its app doesn't know that yet
+      await newer.add(NOTES, "n1", { title: "one", color: "red" });
+      await syncMelonFire(newer.database, profile);
+      await syncMelonFire(device.database, profile);
+      await device.add(NOTES, "n2", { title: "two" });
+
+      await syncMelonFire(device.database, profile);
+
+      expect(Object.keys(await restored(profile, NOTES))).toEqual(["n1", "n2"]);
+      // And devices that can be migrated still are
+      expect((await profile.get()).data().melonSchema).toMatchObject({
+        version: 3,
+        revision: 2,
+      });
+    },
+  );
+
+  // Up to v5, the schema version that it last pulled with isn't known
+  test("what's already here stays, even if the backup lost it", async () => {
     const profile = newProfile();
     const device = new Device(1);
     await device.add(NOTES, "n1", { title: "one" });
     await syncMelonFire501(device.database, profile);
     device.update(2);
     await device.edit(NOTES, "n1", { color: "green" });
+    await device.add(TAGS, "t1", { title: "here" });
     await syncMelonFire501(device.database, profile);
     await syncMelonFire501(device.database, profile);
-    const stored = profile.collection(NOTES).doc("n1");
-    await stored.update({ color: "older" });
+    await profile.collection(NOTES).doc("n1").update({ color: "older" });
+    await profile.collection(TAGS).doc("t1").update({ title: "older" });
 
     await syncMelonFire(device.database, profile);
 
     expect((await device.rows(NOTES)).n1.color).toBe("green");
+    expect(await device.rows(TAGS)).toEqual({ t1: { title: "here" } });
   });
 
   test("a row that's only in the backup isn't added without its other columns", async () => {
@@ -467,7 +604,11 @@ describe("with versions that don't know about schemas", () => {
     await newer.add(NOTES, "n1", { title: "one", color: "red" });
     await syncMelonFire(newer.database, profile);
     const { melonSchema } = (await profile.get()).data();
-    expect(melonSchema).toEqual({ version: 2, revision: 1 });
+    expect(melonSchema).toEqual({
+      version: 2,
+      migratesFrom: 1,
+      revision: 1,
+    });
 
     const older = new Device(1);
     await old(older.database, profile);

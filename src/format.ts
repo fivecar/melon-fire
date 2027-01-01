@@ -15,13 +15,30 @@ export interface MelonFireBaseDoc extends MelonFireRoot {
   // For each revision that was a big batch, its firestore docId is mapped in
   // this object. You can then find the batchDoc at baseDoc/melonBatches/[token]
   melonBatchTokens?: MelonBatchTokens;
-  melonSchema?: MelonSchema; // Since 5.1. Older versions leave it as it is
+  melonSchema?: StoredSchema; // Since v6. Older versions leave it as it is
 }
 
-/** The app's database schema on the device that pushed `revision`. */
+/** The latest schema of the app's database that the backup was pushed with. */
 export interface MelonSchema {
   version: number;
-  // Tells security rules that the push came from a version that checks `version`
+  // The oldest version that the app can migrate to `version`, or `version` if it
+  // has no migrations. An update empties the database of a device below that.
+  migratesFrom: number;
+}
+
+/**
+ * Whether a device with this schema has to be updated before it pushes. One whose
+ * database that update would empty doesn't: whatever it held back would be gone.
+ */
+export const isOutdated = (
+  { version }: MelonSchema,
+  backup: MelonSchema | undefined,
+): boolean =>
+  !!backup && backup.version > version && backup.migratesFrom <= version;
+
+export interface StoredSchema extends MelonSchema {
+  // Equals melonLatestRevision if the latest push came from a version that knows
+  // about all this, which security rules can ask for
   revision: number;
 }
 
@@ -98,7 +115,7 @@ export function removeMelonFields(record: ChangeRecord): ChangeRecord {
 export interface ServerState {
   nextRevision: number; // The one the next push writes: exclusive when reading
   batchTokens: MelonBatchTokens;
-  schemaVersion?: number; // The latest that was pushed with, if it's known
+  schema?: MelonSchema; // Missing if only versions before v6 have pushed
 }
 
 export function serverStateFrom(
@@ -109,7 +126,7 @@ export function serverStateFrom(
   return {
     nextRevision: (stored?.melonLatestRevision ?? 0) + 1,
     batchTokens: stored?.melonBatchTokens ?? {},
-    schemaVersion: stored?.melonSchema?.version,
+    schema: stored?.melonSchema,
   };
 }
 
