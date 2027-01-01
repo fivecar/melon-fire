@@ -24,6 +24,22 @@ export class RevisionMovedError extends Error {
   }
 }
 
+/**
+ * A device with a later version of the app's database schema has pushed. This
+ * one can't know that version's new columns, so its push would empty them in the
+ * backup. Everything was pulled, and its changes stay unsent until its app is
+ * updated.
+ */
+export class OutdatedSchemaError extends Error {
+  readonly name = "MelonFireOutdatedSchemaError";
+
+  constructor(backupVersion: number, deviceVersion: number) {
+    super(
+      `Not pushed: the backup has schema version ${backupVersion}, but this device only ${deviceVersion}. The app has to be updated here`,
+    );
+  }
+}
+
 /** A part of the backup is missing. Going on would skip it for good. */
 export class BackupDamagedError extends Error {
   readonly name = "MelonFireBackupDamagedError";

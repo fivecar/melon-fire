@@ -187,6 +187,65 @@ it's `"unverified"` if the database was last synced by a version before 5,
 If `deletionsLeft` is above 0, there were more deletions than fit in one push. The next
 sync sends more of them.
 
+### <a name="schema"></a>Changing your schema
+
+When you add a column or a table, some people will have updated your app on one device
+and not yet on another. Since v5.1, MelonFire handles that if you pass your
+[migrations](https://watermelondb.dev/docs/Advanced/Migrations) to WatermelonDB's
+adapter:
+
+- **A device with an older schema than the backup pulls, but doesn't push.** It would
+  empty the new columns of every row it sends. `syncMelonFire` throws an
+  `OutdatedSchemaError` if there was something to push. Nothing is lost: the rows stay
+  unsent, and go with the first sync after the app's update. That's what you may want
+  to tell people:
+
+  ```Typescript
+  try {
+    await syncMelonFire(db, syncDocRef);
+  } catch (err) {
+    if (err instanceof OutdatedSchemaError) {
+      // "Update the app on this device to go on backing up"
+    }
+  }
+  ```
+
+- **After its update, a device catches up** with what its old schema had no place for:
+  the rows of new tables, and the values of new columns. That takes one sync that
+  reads the whole backup, and only if another device has already pushed with a newer
+  schema.
+
+This works by version number, so any new schema version holds back the devices that
+don't have it yet, even if it only adds a table. If you release on several stores, or
+have beta testers, a device may have to wait until its update is out.
+
+What it can't do:
+
+- Versions before 5.1 don't look at schema versions. They push whatever their schema is,
+  and empty the new columns. So ship 5.1 some time before you change your schema. If old
+  versions are still around by then, add this rule with the number of that first
+  new schema version. It refuses their pushes, but only to people who have pushed from
+  that schema version or a later one:
+
+  ```
+  function knowsSchema() {
+    let before = resource.data.get("melonSchema", {});
+    let after = request.resource.data;
+    return before.get("version", 0) < 7 // <- your number
+      || after.get("melonLatestRevision", 0)
+        == resource.data.get("melonLatestRevision", 0)
+      || after.melonSchema.revision == after.melonLatestRevision;
+  }
+  allow update: if /* your other conditions && */ knowsSchema();
+  ```
+
+  An old version's sync then fails with Firestore's `permission-denied` until the app is
+  updated. Its changes stay on the device.
+- If a migration step fills a new column with something else than `null`, `""`, `0` or
+  `false`, that value stays, and the next change of the row pushes it. The same goes for
+  columns you add with `unsafeExecuteSql`: MelonFire doesn't know about them, so they
+  aren't caught up with.
+
 ### Note for Upgraders to v2.0+
 We now use a named export for `syncMelonFire`, which was needed because `microbundle` doesn't support having both a default export and a named export. So you'll now need to `import { syncMelonFire } from "melon-fire"` instead.
 
@@ -197,7 +256,7 @@ We now use a named export for `syncMelonFire`, which was needed because `microbu
   your collection doesn't have to be `"users"` — it can be anything you want.
 - You pass a `DocumentReference` to MelonFire, which will then write several of
   its own fields into the document (currently: `melonLatestRevision`,
-  `melonLatestDate`, and `melonBatchTokens`). It'll also create
+  `melonLatestDate`, `melonBatchTokens`, and `melonSchema`). It'll also create
   a collection under `syncDocRef` for each table in your database, as well as
   collections called `melonDeletes`, where it stores deletions, and `melonBatches`,
   for pushes that are too large for one transaction. If you don't
@@ -290,18 +349,8 @@ know](mailto:philip@sparkanvil.com).
 
 ## <a name="limits"></a>Limitations
 
-- `schemaVersion` and `migrations` from WatermelonDB's sync protocol aren't
-  supported yet. This isn't a technical limitation — it's merely because I don't
-  myself need these yet. If you have a need to process migrations, please submit
-  a PR and I'll be happy to integrate your work. Or I'll get to it when I need
-  it. In the meantime, changing your schema can lose data, without an error, for people
-  who have two devices and don't update your app on both at the same time:
-  - A new column: the old version drops it from the rows it receives. When that device
-    changes such a row later, the backup loses the column's value. If it has been
-    updated by then, the other devices lose it too.
-  - A new table: the old version skips its rows, and doesn't get them after its update
-    either. Call `restoreMissingRows` once after an update that adds a table, even
-    though `getReadState` says `"complete"`.
+- While somebody's devices have different versions of your schema, the older ones
+  don't push. See [Changing your schema](#schema).
 - A row that Firestore refuses, such as one above its limit of 1 MiB per document,
   keeps everything from being pushed until the row is changed or deleted.
 - The amount of storage needed in Firestore could exceed your database size,

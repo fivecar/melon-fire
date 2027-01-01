@@ -19,6 +19,7 @@ import {
   documentBytes,
   MelonBatchDoc,
   MelonFireBaseDoc,
+  MelonSchema,
   ServerState,
   serverStateFrom,
   stringBytes,
@@ -129,6 +130,10 @@ export class PushDeferred extends Error {
   }
 }
 
+export interface PushArgs extends SyncPushArgs {
+  schemaVersion: number; // This device's
+}
+
 interface PushResult {
   summary: PushSummary;
   rejectedIds: SyncRejectedIds; // Not sent: they have to stay unsynced
@@ -152,6 +157,7 @@ interface Upload {
   path: "transaction" | "staged";
   baseDoc: DocumentReference;
   revision: number;
+  schemaVersion: number;
   rows: RowToPush[];
   deletions: DeletionList[];
   leftOver: DeletionList[]; // Deletions that this push can't hold
@@ -184,7 +190,7 @@ is taken out of them, or none would ever be marked.
 */
 export async function pushChanges(
   baseDoc: DocumentReference,
-  { changes, lastPulledAt }: SyncPushArgs,
+  { changes, lastPulledAt, schemaVersion }: PushArgs,
   options: SyncOptions = {},
   customLimits: Partial<PushLimits> = {}, // For tests
 ): Promise<PushResult> {
@@ -194,6 +200,7 @@ export async function pushChanges(
     path: "transaction",
     baseDoc,
     revision: lastPulledAt,
+    schemaVersion,
     rows: listRows(baseDoc, changes),
     deletions,
     leftOver: [],
@@ -356,7 +363,7 @@ const isWorthStaging = (err: any, upload: Upload, limits: PushLimits) =>
 
 /** Requires that the upload fits, see fitsTransaction(). */
 async function pushInTransaction(upload: Upload, limits: PushLimits) {
-  const { baseDoc, revision, rows, deletions } = upload;
+  const { baseDoc, revision, schemaVersion, rows, deletions } = upload;
 
   await runTransaction(
     baseDoc.firestore,
@@ -372,6 +379,7 @@ async function pushInTransaction(upload: Upload, limits: PushLimits) {
       const updatedBase: Omit<MelonFireBaseDoc, "melonBatchTokens"> = {
         melonLatestRevision: revision,
         melonLatestDate: new Date().toISOString(),
+        melonSchema: { version: schemaVersion, revision },
       };
       // Merging to not overwrite any batch tokens.
       trans.set(baseDoc, updatedBase, { merge: true });
@@ -409,7 +417,7 @@ If we fail, what we've staged stays. All we know then is that we got no answer:
 the batch may have been published, and cleaning up would delete a live one.
 */
 async function pushStaged(
-  { baseDoc, revision, rows, deletions }: Upload,
+  { baseDoc, revision, schemaVersion, rows, deletions }: Upload,
   limits: PushLimits,
   onStaged?: SyncOptions["onStaged"],
 ) {
@@ -426,7 +434,12 @@ async function pushStaged(
     onStaged?.(stagedRows, rows.length);
   }
 
-  await publish(baseDoc, batchDoc, revision, deletions[0]?.deletes ?? {});
+  await publish(
+    baseDoc,
+    batchDoc,
+    { version: schemaVersion, revision },
+    deletions[0]?.deletes ?? {},
+  );
 }
 
 function groupRows(
@@ -457,9 +470,11 @@ function groupRows(
 async function publish(
   baseDoc: DocumentReference,
   batchDoc: DocumentReference,
-  revision: number,
+  schema: MelonSchema,
   deletes: TableDeletes,
 ) {
+  const { revision } = schema;
+
   for (let attempt = 1; ; attempt++) {
     try {
       return await runTransaction(baseDoc.firestore, async trans => {
@@ -480,6 +495,7 @@ async function publish(
           melonLatestRevision: root.melonLatestRevision,
           melonLatestDate: root.melonLatestDate,
           melonBatchTokens: { ...server.batchTokens, [revision]: batchDoc.id },
+          melonSchema: schema,
         };
         trans.set(batchDoc, root);
         // We merge when writing baseDoc so that we don't overwrite other things.

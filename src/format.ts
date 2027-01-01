@@ -15,6 +15,14 @@ export interface MelonFireBaseDoc extends MelonFireRoot {
   // For each revision that was a big batch, its firestore docId is mapped in
   // this object. You can then find the batchDoc at baseDoc/melonBatches/[token]
   melonBatchTokens?: MelonBatchTokens;
+  melonSchema?: MelonSchema; // Since 5.1. Older versions leave it as it is
+}
+
+/** The app's database schema on the device that pushed `revision`. */
+export interface MelonSchema {
+  version: number;
+  // Tells security rules that the push came from a version that checks `version`
+  revision: number;
 }
 
 export interface MelonBatchDoc extends MelonFireRoot {
@@ -90,6 +98,7 @@ export function removeMelonFields(record: ChangeRecord): ChangeRecord {
 export interface ServerState {
   nextRevision: number; // The one the next push writes: exclusive when reading
   batchTokens: MelonBatchTokens;
+  schemaVersion?: number; // The latest that was pushed with, if it's known
 }
 
 export function serverStateFrom(
@@ -100,6 +109,7 @@ export function serverStateFrom(
   return {
     nextRevision: (stored?.melonLatestRevision ?? 0) + 1,
     batchTokens: stored?.melonBatchTokens ?? {},
+    schemaVersion: stored?.melonSchema?.version,
   };
 }
 

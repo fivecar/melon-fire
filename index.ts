@@ -6,14 +6,16 @@ import {
   SyncRejectedIds,
 } from "@nozbe/watermelondb/sync";
 import { DocumentReference } from "@react-native-firebase/firestore";
-import { ServerBehindError } from "./src/errors";
+import { OutdatedSchemaError, ServerBehindError } from "./src/errors";
 import { MIN_REVISION } from "./src/format";
 import {
   adaptToLocalRows,
   getLastPushedRevision,
   markFullReadCompleted,
+  oldestKnownSchemaVersion,
   rejectDeletionsOfReaddedRows,
   selectMissing,
+  selectNewInSchema,
   setLastPushedRevision,
   TableRows,
   withWriteHooks,
@@ -29,6 +31,7 @@ import {
 
 export {
   BackupDamagedError,
+  OutdatedSchemaError,
   RevisionMovedError,
   ServerBehindError,
 } from "./src/errors";
@@ -62,6 +65,7 @@ interface PullToApply {
   changes: SyncDatabaseChangeSet;
   timestamp: number;
   additions: TableRows; // Only for rows that the phone doesn't hold
+  newValues: TableRows; // Of columns that the schema has got
   completesFullRead: boolean;
   pulledRows: number; // Rows and deletions, without the additions
 }
@@ -98,7 +102,10 @@ async function syncWithLimits(
   try {
     await sync(database, baseDoc, options, limits, summary);
   } catch (err) {
-    if (err instanceof ServerBehindError) {
+    if (
+      err instanceof ServerBehindError ||
+      err instanceof OutdatedSchemaError
+    ) {
       throw err;
     }
     // Deliberately not catch errors on this one so that caller can know.
@@ -128,6 +135,12 @@ export async function restoreMissingRows(
       saved,
       MIN_REVISION,
     );
+    const { newRows, newValues } = selectNewInSchema(
+      olderRows,
+      saved.migration,
+    );
+    // Rows of new tables aren't missing because something went wrong
+    Object.keys(newRows).forEach(table => delete olderRows[table]);
     const missing = await selectMissing(database, olderRows);
     const pulledRows = countSyncChanges(changes);
 
@@ -138,7 +151,8 @@ export async function restoreMissingRows(
     return {
       changes,
       timestamp,
-      additions: summary.added ? missing : {},
+      additions: { ...newRows, ...(summary.added ? missing : {}) },
+      newValues,
       completesFullRead: summary.added || summary.missingRows === 0,
       pulledRows,
     };
@@ -154,8 +168,21 @@ async function sync(
   limits: Partial<PushLimits> | undefined,
   summary: SyncSummary,
 ) {
+  const schemaVersion = database.schema.version;
+  let backupVersion: number | undefined;
+
   const push = async (params: SyncPushArgs) => {
-    const pushed = await pushChanges(baseDoc, params, options, limits);
+    // It can't change until we push without our transaction noticing, because
+    // that takes a new revision.
+    if (backupVersion !== undefined && backupVersion > schemaVersion) {
+      throw new OutdatedSchemaError(backupVersion, schemaVersion);
+    }
+    const pushed = await pushChanges(
+      baseDoc,
+      { ...params, schemaVersion },
+      options,
+      limits,
+    );
     await setLastPushedRevision(database, params.lastPulledAt);
     summary.push = pushed.summary;
     return pushed.rejectedIds;
@@ -164,17 +191,19 @@ async function sync(
   await synchronizeOnce(
     database,
     async saved => {
-      const { changes, timestamp, isFullRead } = await pullChanges(
-        tablesOf(database),
-        baseDoc,
-        saved,
+      const pulled = await pullChanges(tablesOf(database), baseDoc, saved);
+      const { newRows, newValues } = selectNewInSchema(
+        pulled.olderRows,
+        saved.migration,
       );
+      backupVersion = pulled.schemaVersion;
       return {
-        changes,
-        timestamp,
-        additions: {},
-        completesFullRead: isFullRead,
-        pulledRows: countSyncChanges(changes),
+        changes: pulled.changes,
+        timestamp: pulled.timestamp,
+        additions: newRows,
+        newValues,
+        completesFullRead: pulled.isFullRead,
+        pulledRows: countSyncChanges(pulled.changes),
       };
     },
     push,
@@ -204,7 +233,12 @@ async function synchronizeOnce(
   await synchronize({
     database: withWriteHooks(database, {
       beforeApply: () =>
-        adaptToLocalRows(database, pulled.changes, pulled.additions),
+        adaptToLocalRows(
+          database,
+          pulled.changes,
+          pulled.additions,
+          pulled.newValues,
+        ),
       afterApply: async () => {
         if (pulled.completesFullRead) {
           await markFullReadCompleted(database);
@@ -214,10 +248,11 @@ async function synchronizeOnce(
       beforeMark: () =>
         rejectDeletionsOfReaddedRows(database, pushed, rejectedIds),
     }),
-    pullChanges: async ({ lastPulledAt }) => {
+    pullChanges: async ({ lastPulledAt, migration }) => {
       pulled = await pull({
         lastPulledAt,
         lastPushedRevision: await getLastPushedRevision(database),
+        migration,
       });
       return { changes: pulled.changes, timestamp: pulled.timestamp };
     },
@@ -232,6 +267,7 @@ async function synchronizeOnce(
     // I don't even know what that really means, but we need this flag to be
     // true because we only keep the most recent record/version of each record.
     sendCreatedAsUpdated: true,
+    migrationsEnabledAtVersion: await oldestKnownSchemaVersion(database),
   });
 }
 

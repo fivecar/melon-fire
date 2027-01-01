@@ -212,6 +212,7 @@ describe("a transaction holds", () => {
         profile,
         {
           lastPulledAt: 1,
+          schemaVersion: 1,
           changes: {
             entries: {
               created: [
@@ -334,7 +335,7 @@ describe.each(PATHS)("a push ($path)", ({ path, limits, transactions }) => {
 
     const { summary } = await exportsForTesting.pushChanges(
       profile,
-      { changes: passed, lastPulledAt: 1 },
+      { changes: passed, lastPulledAt: 1, schemaVersion: 1 },
       {},
       limits,
     );
