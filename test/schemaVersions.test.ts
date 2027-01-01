@@ -548,6 +548,7 @@ describe("after an update that changes the schema", () => {
     const device = new Device(1);
     await newer.add(NOTES, "n1", { title: "one", color: "red" });
     await staged(newer.database, profile);
+    await syncMelonFire(newer.database, profile); // Pulls what it has pushed
     await syncMelonFire(device.database, profile);
     const { melonBatchTokens } = (await profile.get()).data();
     await profile.collection("melonBatches").doc(melonBatchTokens[1]).delete();
