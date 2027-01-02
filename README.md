@@ -290,6 +290,12 @@ updated, and its changes stay on the device. If there are 500 or more, it upload
 into `melonBatches` at each sync before it's refused, and they stay there: with one sync
 per hour, that can be tens of thousands of writes a day for one device.
 
+### Note for Upgraders to v6.1+
+
+The queries for a batch's rows have a `limit` now, from 16 up to 10,000. If your security
+rules check `request.query.limit`, allow that under `melonBatches`, or large restores
+fail with `permission-denied`. All other queries still have none.
+
 ### Note for Upgraders to v2.0+
 We now use a named export for `syncMelonFire`, which was needed because `microbundle` doesn't support having both a default export and a named export. So you'll now need to `import { syncMelonFire } from "melon-fire"` instead.
 
@@ -397,11 +403,14 @@ know](mailto:philip@sparkanvil.com).
   don't push. See [Changing your schema](#schema).
 - A row that Firestore refuses, such as one above its limit of 1 MiB per document,
   keeps everything from being pushed until the row is changed or deleted.
-- MelonFire reads a backup in pages of about 16 MiB, but all rows that are new to a
-  device have to fit into its memory at once, because they're written together or not at
-  all. An Android phone that gives your app 192 MB can't restore more than about 20,000
-  rows of 3 kB in one go with versions before 6.1. Near 100,000 rows of that size,
-  WatermelonDB itself fails, with `RangeError: String length exceeds limit`.
+- A restore that's interrupted starts over, and its reads are billed again: rows are
+  written together once all of them are there, or not at all. So they also have to fit
+  into memory at once. Large batches are read in pages of roughly 32 MiB, but what was
+  pushed outside of batches comes in one query per table. On Android, the SDK needs
+  about three times the size of an answer, and many phones give an app 192 MB.
+- WatermelonDB hands everything that a sync changes to SQLite as one JSON text, which
+  can't be longer than 268 million characters in Hermes. A restore of more than that
+  fails with `RangeError: String length exceeds limit`, on iOS, too.
 - The amount of storage needed in Firestore could exceed your database size,
   depending on your usage pattern. As described in the Architecture section
   above, MelonFire replicates records when you push more than 2,000 changes (or

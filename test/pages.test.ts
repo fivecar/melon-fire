@@ -1,4 +1,4 @@
-/** Reading a backup in pages: what's in more than one query's answer. */
+/** Reading a batch in pages. */
 import {
   afterAll,
   afterEach,
@@ -37,7 +37,8 @@ afterEach(() => {
 });
 afterAll(closeClients);
 
-const FIRST_PAGE = 100;
+const FIRST_PAGE = 16;
+const PAGE_BYTES = 32 * 1024 * 1024;
 const LARGE_NOTE = "x".repeat(40_000);
 
 const rowsNamed = (count: number, prefix: string, columns: object = {}) =>
@@ -47,13 +48,10 @@ const rowsNamed = (count: number, prefix: string, columns: object = {}) =>
 const sorted = (rows: any[]) =>
   [...rows].sort((a, b) => (a.id < b.id ? -1 : 1));
 
-/** A backup of one revision, in a batch or not, as any version writes it. */
-async function newBackup(
-  rows: { entries: any[]; lists?: any[] },
-  staged = false,
-) {
+/** A backup of one batch, as any version writes it. */
+async function newBackup(rows: { entries: any[]; lists?: any[] }) {
   const profile = newProfile();
-  await writeRows(await writeRevision(profile, 1, { staged }), 1, rows);
+  await writeRows(await writeRevision(profile, 1, { staged: true }), 1, rows);
   return profile;
 }
 
@@ -66,38 +64,21 @@ async function pageSizes(work: () => Promise<unknown>) {
   return sizes;
 }
 
-describe("a restore in pages", () => {
-  test.each([false, true])(
-    "brings every row, however many fill a page (in a batch: %s)",
-    async staged => {
-      for (const count of [0, 99, 100, 101, 250]) {
-        const entries = rowsNamed(count, "");
-        const profile = await newBackup({ entries }, staged);
+describe("a batch in pages", () => {
+  test("brings every row, however many fill a page", async () => {
+    for (const count of [0, 15, 16, 17, 250]) {
+      const entries = rowsNamed(count, "");
+      const profile = await newBackup({ entries });
 
-        expect((await restore(syncMelonFire, profile)).entries).toEqual(
-          sorted(entries),
-        );
-      }
-    },
-  );
-
-  test("goes on from one revision to the next within a page", async () => {
-    const profile = newProfile();
-    const entries: any[] = [];
-    for (let revision = 1; revision <= 5; revision++) {
-      const rows = rowsNamed(45, `r${revision}-`);
-      await writeRevision(profile, revision, { entries: rows });
-      entries.push(...rows);
+      expect((await restore(syncMelonFire, profile)).entries).toEqual(
+        sorted(entries),
+      );
     }
-
-    expect((await restore(syncMelonFire, profile)).entries).toEqual(
-      sorted(entries),
-    );
   });
 
-  test("asks for as many rows as make up 16 MiB", async () => {
-    const entries = rowsNamed(600, "", { note: LARGE_NOTE });
-    const profile = await newBackup({ entries }, true);
+  test("grows a hundredfold at most, up to 10,000 rows", async () => {
+    const entries = rowsNamed(1700, "");
+    const profile = await newBackup({ entries });
 
     const sizes = await pageSizes(async () =>
       expect((await restore(syncMelonFire, profile)).entries).toEqual(
@@ -105,35 +86,52 @@ describe("a restore in pages", () => {
       ),
     );
 
-    const [largest] = [...sizes].sort((a, b) => b - a);
-    expect(largest).toBeGreaterThan(400);
-    expect(largest).toBeLessThan(420); // 16 MiB / 40,000 bytes
+    // The first page of each table, and the two after it
+    expect(sizes).toEqual([FIRST_PAGE, FIRST_PAGE, 1600, 10_000]);
+  });
+
+  test("asks for as many rows as make up 32 MiB", async () => {
+    const entries = rowsNamed(FIRST_PAGE, "", { note: LARGE_NOTE });
+    const profile = await newBackup({ entries });
+
+    const sizes = await pageSizes(() => restore(syncMelonFire, profile));
+
+    const rows = sizes[2] / (PAGE_BYTES / LARGE_NOTE.length);
+    expect(rows).toBeGreaterThan(0.95);
+    expect(rows).toBeLessThanOrEqual(1);
   });
 
   test("goes by the average if rows differ in size", async () => {
-    const entries = entryIds(150).map((id, i) =>
+    const entries = entryIds(FIRST_PAGE).map((id, i) =>
       entryRow(id, { note: i % 2 ? LARGE_NOTE + LARGE_NOTE : "small" }),
     );
     const profile = await newBackup({ entries });
 
     const sizes = await pageSizes(() => restore(syncMelonFire, profile));
 
-    expect(Math.max(...sizes)).toBeGreaterThan(380);
-    expect(Math.max(...sizes)).toBeLessThan(440);
+    const rows = sizes[2] / (PAGE_BYTES / LARGE_NOTE.length);
+    expect(rows).toBeGreaterThan(0.95);
+    expect(rows).toBeLessThanOrEqual(1);
   });
 
-  test("lets a page grow tenfold at most", async () => {
-    const profile = await newBackup({ entries: rowsNamed(150, "") });
+  test("leaves what was pushed outside of a batch in one query", async () => {
+    const profile = newProfile();
+    const entries = rowsNamed(250, "");
+    await writeRevision(profile, 1, { entries });
 
-    const sizes = await pageSizes(() => restore(syncMelonFire, profile));
+    const sizes = await pageSizes(async () =>
+      expect((await restore(syncMelonFire, profile)).entries).toEqual(
+        sorted(entries),
+      ),
+    );
 
-    expect(Math.max(...sizes)).toBe(10 * FIRST_PAGE);
+    expect(sizes).toEqual([]);
   });
 
   test("reads what follows the first pages one table after the other", async () => {
     const profile = await newBackup({
-      entries: rowsNamed(150, ""),
-      lists: entryIds(150, "list").map(id => ({ id, title: id })),
+      entries: rowsNamed(50, ""),
+      lists: entryIds(50, "list").map(id => ({ id, title: id })),
     });
     const { getDocsFromServer } = firestore;
     let open = 0;
@@ -168,14 +166,14 @@ describe("a restore in pages", () => {
 
     const { lists, entries } = await restore(syncMelonFire, profile);
 
-    expect([lists.length, entries.length]).toEqual([150, 150]);
+    expect([lists.length, entries.length]).toEqual([50, 50]);
     expect(openAtOnce).toEqual([1, 1]);
   });
 });
 
 describe("between two pages", () => {
   const IDS = entryIds(250).sort();
-  const READS_BEFORE_PAGE_2 = 4; // The profile, both tables, the deletions
+  const READS_BEFORE_PAGE_2 = 4; // The profile, the batch, both tables
 
   /** What a new phone has if `interfere` runs on another one before page 2. */
   async function restoreWhile(interfere: (database: any) => Promise<unknown>) {
@@ -201,7 +199,7 @@ describe("between two pages", () => {
   }
 
   // The first and the last are on different pages
-  const TOUCHED = [IDS[0], IDS[99], IDS[100], IDS[249]];
+  const TOUCHED = [IDS[0], IDS[15], IDS[16], IDS[249]];
 
   test("another device can change rows", async () => {
     const { phone, other } = await restoreWhile(database =>

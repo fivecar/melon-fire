@@ -22,7 +22,6 @@ import {
   ChangeRecordWithWatermelonInternals,
   DELETE_COLLECTION,
   DeleteRecord,
-  documentBytes,
   MelonBatchDoc,
   MelonSchema,
   MIN_REVISION,
@@ -37,15 +36,14 @@ import { TableRows } from "./localState";
 // Giving up a transaction looks to the SDK like a reason to run it again
 const READ_ONLY = { maxAttempts: 1 };
 
-// Rows are read in pages, because the SDK holds a query's whole answer in memory,
-// on Android at about three times its size, and apps get as little as 192 MB there.
-// Much smaller pages would be slow: before each one, the SDK searches all rows of
-// the collection that are already in its cache.
-const PAGE_BYTES = 16 * 1024 * 1024;
-const MAX_PAGE_ROWS = 10_000;
-// We don't know yet how large the rows are, and one can have 1 MiB
-const FIRST_PAGE_ROWS = 100;
-const MAX_PAGE_GROWTH = 10; // In case the next rows are much larger
+// A batch can be as large as the database, so it's read in pages: the SDK holds a
+// query's whole answer in memory, on Android at about three times its size, where
+// many phones give an app 192 MB. Smaller pages would be slower, because before
+// each one, the SDK searches all rows of the collection that are in its cache.
+const PAGE_BYTES = 32 * 1024 * 1024;
+const MAX_PAGE_ROWS = 10_000; // Small rows take far more memory than their size
+const FIRST_PAGE_ROWS = 16; // Their size isn't known yet, and one can have 1 MiB
+const MAX_PAGE_GROWTH = 100; // In case the next rows are much larger
 const SAMPLE_ROWS = 100;
 
 interface Change {
@@ -276,9 +274,13 @@ async function readBatch(
   latest: LatestChanges,
 ) {
   const batchDoc = doc(collection(baseDoc, BATCH_COLLECTION), token);
-  const [batchSnap] = await Promise.all([
+  const firstPages = Array.from(latest.keys()).map(table => {
+    const rows = rowsOf(batchDoc, table, revision, revision + 1);
+    return { table, rows, pageQuery: rows, size: FIRST_PAGE_ROWS };
+  });
+  const [batchSnap, nextPages] = await Promise.all([
     getDocFromServer(batchDoc),
-    readRows(batchDoc, revision, revision + 1, latest),
+    Promise.all(firstPages.map(page => readPage(page, latest))),
   ]);
 
   // It's published together with its token, so this backup is damaged. Going on
@@ -287,31 +289,8 @@ async function readBatch(
     throw new BackupDamagedError(revision, token);
   }
   keepDeletions(latest, revision, (batchSnap.data() as MelonBatchDoc).deletes);
-}
 
-/** `root` is the baseDoc or a batchDoc. */
-async function readRows(
-  root: DocumentReference,
-  startRevision: number,
-  endRevision: number, // exclusive!
-  latest: LatestChanges,
-) {
-  const firstPages = Array.from(latest.keys()).map(table => {
-    const rows = query(
-      collection(root, table),
-      where("melonFireRevision", ">=", startRevision),
-      where("melonFireRevision", "<", endRevision),
-      orderBy("melonFireRevision"),
-    );
-    return { table, rows, pageQuery: rows, size: FIRST_PAGE_ROWS };
-  });
-
-  // All tables at once, since that's usually everything there is. What's left is
-  // read one table after the other, so that only one large page is in memory.
-  const nextPages = await Promise.all(
-    firstPages.map(page => readPage(page, latest)),
-  );
-
+  // One after the other, so that only one large page is in memory
   for (let page of nextPages) {
     while (page) {
       page = await readPage(page, latest);
@@ -325,7 +304,7 @@ async function readPage(
   latest: LatestChanges,
 ): Promise<Page | undefined> {
   const { docs } = await getDocsFromServer(query(pageQuery, limit(size)));
-  // Made before we take the rows, which removes the revision that it goes by
+  // Made before keepRows(), which removes the revision that it goes by
   const nextPage =
     docs.length < size
       ? undefined
@@ -336,6 +315,63 @@ async function readPage(
           size: nextPageSize(docs),
         };
 
+  keepRows(docs, table, latest);
+  return nextPage;
+}
+
+/** How many rows make up PAGE_BYTES, going by a sample of the page before. */
+function nextPageSize(docs: QueryDocumentSnapshot[]): number {
+  const step = Math.ceil(docs.length / SAMPLE_ROWS);
+  const sample = docs.filter((_, index) => index % step === 0);
+  const bytes = JSON.stringify(sample.map(snap => snap.data())).length; // Roughly
+
+  return Math.min(
+    Math.ceil(PAGE_BYTES / (bytes / sample.length)),
+    docs.length * MAX_PAGE_GROWTH,
+    MAX_PAGE_ROWS,
+  );
+}
+
+/**
+ * Reads what was pushed outside of batches. Not in pages: a query with a limit gets
+ * very slow if rows in the SDK's cache were changed elsewhere, since the SDK fills
+ * the page up again for each of them. The rows of a batch never change.
+ */
+async function readRows(
+  baseDoc: DocumentReference,
+  startRevision: number,
+  endRevision: number, // exclusive!
+  latest: LatestChanges,
+) {
+  await Promise.all(
+    Array.from(latest.keys()).map(async table => {
+      const { docs } = await getDocsFromServer(
+        rowsOf(baseDoc, table, startRevision, endRevision),
+      );
+      keepRows(docs, table, latest);
+    }),
+  );
+}
+
+/** `root` is the baseDoc or a batchDoc. */
+const rowsOf = (
+  root: DocumentReference,
+  table: string,
+  startRevision: number,
+  endRevision: number, // exclusive!
+) =>
+  query(
+    collection(root, table),
+    where("melonFireRevision", ">=", startRevision),
+    where("melonFireRevision", "<", endRevision),
+    orderBy("melonFireRevision"),
+  );
+
+function keepRows(
+  docs: QueryDocumentSnapshot[],
+  table: string,
+  latest: LatestChanges,
+) {
   docs.forEach(snap => {
     // We shouldn't have uploaded those internals... but now we have to
     // accept that our type, coming out of the cloud, will always have the
@@ -346,23 +382,6 @@ async function readPage(
 
     keepLatest(latest, table, row.id, { revision, row });
   });
-  return nextPage;
-}
-
-/** How many rows make up PAGE_BYTES, going by a sample of the page before. */
-function nextPageSize(docs: QueryDocumentSnapshot[]): number {
-  const step = Math.ceil(docs.length / SAMPLE_ROWS);
-  const sample = docs.filter((_, index) => index % step === 0);
-  const bytes = sample.reduce(
-    (sum, snap) => sum + documentBytes(snap.ref.path, snap.data()),
-    0,
-  );
-
-  return Math.min(
-    Math.ceil(PAGE_BYTES / (bytes / sample.length)),
-    docs.length * MAX_PAGE_GROWTH,
-    MAX_PAGE_ROWS,
-  );
 }
 
 async function readDeletions(
