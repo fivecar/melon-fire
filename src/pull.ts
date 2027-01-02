@@ -1,4 +1,5 @@
 import { DirtyRaw } from "@nozbe/watermelondb";
+import { MigrationSyncChanges } from "@nozbe/watermelondb/Schema/migrations/getSyncChanges";
 import { SyncDatabaseChangeSet } from "@nozbe/watermelondb/sync";
 import {
   collection,
@@ -18,6 +19,7 @@ import {
   DELETE_COLLECTION,
   DeleteRecord,
   MelonBatchDoc,
+  MelonSchema,
   MIN_REVISION,
   removeMelonFields,
   removeWatermelonInternals,
@@ -42,6 +44,8 @@ type LatestChanges = Map<string, Map<string, Change>>; // by table, then id
 export interface SavedState {
   lastPulledAt?: number | null; // The position: the revision to pull from next
   lastPushedRevision?: number | null;
+  // What the app's database schema has got since the last pull, if anything
+  migration?: MigrationSyncChanges;
 }
 
 export interface PulledChanges {
@@ -50,10 +54,11 @@ export interface PulledChanges {
   // true in the sync config.
   changes: SyncDatabaseChangeSet;
   // Rows whose latest change is below the saved position. None unless
-  // `fromRevision` is.
+  // `fromRevision` is, or the schema has changed.
   olderRows: TableRows;
   timestamp: number;
   isFullRead: boolean;
+  schema?: MelonSchema; // The latest that the backup was pushed with
 }
 
 /*
@@ -84,12 +89,15 @@ export async function pullChanges(
   saved: SavedState,
   fromRevision = saved.lastPulledAt ?? MIN_REVISION,
 ): Promise<PulledChanges> {
+  const { migration } = saved;
   const server = await readServerState(baseDoc, nextRevisionKnownTo(saved));
 
-  const { latest, nextRevision } = await readChanges(
+  const { latest, nextRevision, schema } = await readChanges(
     tables,
     baseDoc,
-    fromRevision,
+    migration && mayHoldMoreThan(migration, server)
+      ? MIN_REVISION
+      : fromRevision,
     server,
   );
 
@@ -97,8 +105,19 @@ export async function pullChanges(
     ...splitAtPosition(latest, saved.lastPulledAt ?? MIN_REVISION),
     timestamp: nextRevision,
     isFullRead: fromRevision === MIN_REVISION,
+    schema,
   };
 }
+
+/**
+ * Whether what this device has pulled so far may have had tables or columns that
+ * its schema didn't have then. They were dropped, so it has to be read again.
+ * `server` may be outdated, but not older than what was pulled.
+ */
+const mayHoldMoreThan = (
+  { from }: NonNullable<MigrationSyncChanges>,
+  { schema }: ServerState,
+) => !schema || schema.version > from;
 
 /**
  * Reads the backup's state for the start of a pull: `minNextRevision` or beyond.
@@ -176,7 +195,11 @@ async function readChanges(
   baseDoc: DocumentReference,
   fromRevision: number,
   server: ServerState,
-): Promise<{ latest: LatestChanges; nextRevision: number }> {
+): Promise<{
+  latest: LatestChanges;
+  nextRevision: number;
+  schema?: MelonSchema;
+}> {
   const latest: LatestChanges = new Map(
     tables.map(table => [table, new Map()]),
   );
@@ -191,7 +214,7 @@ async function readChanges(
     current = await confirmServerState(baseDoc, start);
   } while (start < current.nextRevision);
 
-  return { latest, nextRevision: start };
+  return { latest, nextRevision: start, schema: current.schema };
 }
 
 // It's much faster to pull changes over multiple revisions when they're

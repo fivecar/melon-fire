@@ -212,6 +212,7 @@ describe("a transaction holds", () => {
         profile,
         {
           lastPulledAt: 1,
+          schema: { version: 1, migratesFrom: 1 },
           changes: {
             entries: {
               created: [
@@ -334,7 +335,11 @@ describe.each(PATHS)("a push ($path)", ({ path, limits, transactions }) => {
 
     const { summary } = await exportsForTesting.pushChanges(
       profile,
-      { changes: passed, lastPulledAt: 1 },
+      {
+        changes: passed,
+        lastPulledAt: 1,
+        schema: { version: 1, migratesFrom: 1 },
+      },
       {},
       limits,
     );
@@ -361,6 +366,7 @@ describe.each(PATHS)("a push ($path)", ({ path, limits, transactions }) => {
       // The position stays after a push, so this phone reads its own one
       fullRead: true,
       pulledRows: OLD.length,
+      isSchemaOutdated: false,
       push: {
         path,
         deferred: false,

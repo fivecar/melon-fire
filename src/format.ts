@@ -15,6 +15,31 @@ export interface MelonFireBaseDoc extends MelonFireRoot {
   // For each revision that was a big batch, its firestore docId is mapped in
   // this object. You can then find the batchDoc at baseDoc/melonBatches/[token]
   melonBatchTokens?: MelonBatchTokens;
+  melonSchema?: StoredSchema; // Since v6. Older versions leave it as it is
+}
+
+/** The latest schema of the app's database that the backup was pushed with. */
+export interface MelonSchema {
+  version: number;
+  // The oldest version that the app can migrate to `version`, or `version` if it
+  // has no migrations. An update empties the database of a device below that.
+  migratesFrom: number;
+}
+
+/**
+ * Whether a device with this schema has to be updated before it pushes. One whose
+ * database that update would empty doesn't: whatever it held back would be gone.
+ */
+export const isOutdated = (
+  { version }: MelonSchema,
+  backup: MelonSchema | undefined,
+): boolean =>
+  !!backup && backup.version > version && backup.migratesFrom <= version;
+
+export interface StoredSchema extends MelonSchema {
+  // Equals melonLatestRevision if the latest push came from a version that knows
+  // about all this, which security rules can ask for
+  revision: number;
 }
 
 export interface MelonBatchDoc extends MelonFireRoot {
@@ -90,6 +115,7 @@ export function removeMelonFields(record: ChangeRecord): ChangeRecord {
 export interface ServerState {
   nextRevision: number; // The one the next push writes: exclusive when reading
   batchTokens: MelonBatchTokens;
+  schema?: MelonSchema; // Missing if only versions before v6 have pushed
 }
 
 export function serverStateFrom(
@@ -100,6 +126,7 @@ export function serverStateFrom(
   return {
     nextRevision: (stored?.melonLatestRevision ?? 0) + 1,
     batchTokens: stored?.melonBatchTokens ?? {},
+    schema: stored?.melonSchema,
   };
 }
 

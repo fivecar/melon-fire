@@ -6,14 +6,17 @@ import {
   SyncRejectedIds,
 } from "@nozbe/watermelondb/sync";
 import { DocumentReference } from "@react-native-firebase/firestore";
-import { ServerBehindError } from "./src/errors";
-import { MIN_REVISION } from "./src/format";
+import { OutdatedSchemaError, ServerBehindError } from "./src/errors";
+import { isOutdated, MelonSchema, MIN_REVISION } from "./src/format";
 import {
   adaptToLocalRows,
   getLastPushedRevision,
   markFullReadCompleted,
+  NewInSchema,
+  oldestKnownSchemaVersion,
   rejectDeletionsOfReaddedRows,
   selectMissing,
+  selectNewInSchema,
   setLastPushedRevision,
   TableRows,
   withWriteHooks,
@@ -29,6 +32,7 @@ import {
 
 export {
   BackupDamagedError,
+  OutdatedSchemaError,
   RevisionMovedError,
   ServerBehindError,
 } from "./src/errors";
@@ -40,6 +44,10 @@ export interface SyncSummary {
   fullRead: boolean; // Everything from the first revision on was read
   pulledRows: number; // Rows and deletions the server sent
   push: PushSummary;
+  // The backup has a newer schema than this device, which therefore can't push
+  // until its app is updated. If there was something to push, syncMelonFire throws
+  // an OutdatedSchemaError instead.
+  isSchemaOutdated: boolean;
   retriedAfter?: unknown; // The first try's error, if the second one worked
 }
 
@@ -62,6 +70,7 @@ interface PullToApply {
   changes: SyncDatabaseChangeSet;
   timestamp: number;
   additions: TableRows; // Only for rows that the phone doesn't hold
+  newInSchema: NewInSchema; // Since the last pull
   completesFullRead: boolean;
   pulledRows: number; // Rows and deletions, without the additions
 }
@@ -91,6 +100,7 @@ async function syncWithLimits(
       bytes: 0,
       deletionsLeft: 0,
     },
+    isSchemaOutdated: false,
   };
 
   // WatermelonDB docs say to attempt sync twice, because a failure the first
@@ -98,7 +108,10 @@ async function syncWithLimits(
   try {
     await sync(database, baseDoc, options, limits, summary);
   } catch (err) {
-    if (err instanceof ServerBehindError) {
+    if (
+      err instanceof ServerBehindError ||
+      err instanceof OutdatedSchemaError
+    ) {
       throw err;
     }
     // Deliberately not catch errors on this one so that caller can know.
@@ -128,6 +141,9 @@ export async function restoreMissingRows(
       saved,
       MIN_REVISION,
     );
+    const newInSchema = selectNewInSchema(olderRows, saved.migration);
+    // Rows of new tables aren't missing because something went wrong
+    Object.keys(newInSchema.newRows).forEach(table => delete olderRows[table]);
     const missing = await selectMissing(database, olderRows);
     const pulledRows = countSyncChanges(changes);
 
@@ -139,6 +155,7 @@ export async function restoreMissingRows(
       changes,
       timestamp,
       additions: summary.added ? missing : {},
+      newInSchema,
       completesFullRead: summary.added || summary.missingRows === 0,
       pulledRows,
     };
@@ -154,8 +171,15 @@ async function sync(
   limits: Partial<PushLimits> | undefined,
   summary: SyncSummary,
 ) {
+  let backupSchema: MelonSchema | undefined;
+
   const push = async (params: SyncPushArgs) => {
-    const pushed = await pushChanges(baseDoc, params, options, limits);
+    const pushed = await pushChanges(
+      baseDoc,
+      { ...params, schema: schemaOf(database), backupSchema },
+      options,
+      limits,
+    );
     await setLastPushedRevision(database, params.lastPulledAt);
     summary.push = pushed.summary;
     return pushed.rejectedIds;
@@ -164,17 +188,16 @@ async function sync(
   await synchronizeOnce(
     database,
     async saved => {
-      const { changes, timestamp, isFullRead } = await pullChanges(
-        tablesOf(database),
-        baseDoc,
-        saved,
-      );
+      const pulled = await pullChanges(tablesOf(database), baseDoc, saved);
+      backupSchema = pulled.schema;
+      summary.isSchemaOutdated = isOutdated(schemaOf(database), backupSchema);
       return {
-        changes,
-        timestamp,
+        changes: pulled.changes,
+        timestamp: pulled.timestamp,
         additions: {},
-        completesFullRead: isFullRead,
-        pulledRows: countSyncChanges(changes),
+        newInSchema: selectNewInSchema(pulled.olderRows, saved.migration),
+        completesFullRead: pulled.isFullRead,
+        pulledRows: countSyncChanges(pulled.changes),
       };
     },
     push,
@@ -204,7 +227,12 @@ async function synchronizeOnce(
   await synchronize({
     database: withWriteHooks(database, {
       beforeApply: () =>
-        adaptToLocalRows(database, pulled.changes, pulled.additions),
+        adaptToLocalRows(
+          database,
+          pulled.changes,
+          pulled.additions,
+          pulled.newInSchema,
+        ),
       afterApply: async () => {
         if (pulled.completesFullRead) {
           await markFullReadCompleted(database);
@@ -214,10 +242,11 @@ async function synchronizeOnce(
       beforeMark: () =>
         rejectDeletionsOfReaddedRows(database, pushed, rejectedIds),
     }),
-    pullChanges: async ({ lastPulledAt }) => {
+    pullChanges: async ({ lastPulledAt, migration }) => {
       pulled = await pull({
         lastPulledAt,
         lastPushedRevision: await getLastPushedRevision(database),
+        migration,
       });
       return { changes: pulled.changes, timestamp: pulled.timestamp };
     },
@@ -232,11 +261,23 @@ async function synchronizeOnce(
     // I don't even know what that really means, but we need this flag to be
     // true because we only keep the most recent record/version of each record.
     sendCreatedAsUpdated: true,
+    // A row that was added here, too, is in the backup once the one from there was
+    // merged into it. So if it's deleted elsewhere from now on, this one is meant.
+    conflictResolver: (_table, local, _remote, resolved) =>
+      local._status === "created"
+        ? { ...resolved, _status: "updated" }
+        : resolved,
+    migrationsEnabledAtVersion: await oldestKnownSchemaVersion(database),
   });
 }
 
 // Tables without a model class can't be read or written through WatermelonDB.
 const tablesOf = (database: Database) => Object.keys(database.collections.map);
+
+const schemaOf = ({ schema, adapter }: Database): MelonSchema => ({
+  version: schema.version,
+  migratesFrom: adapter.migrations?.minVersion ?? schema.version,
+});
 
 const countRows = (rows: TableRows) =>
   Object.values(rows).reduce((count, { length }) => count + length, 0);
