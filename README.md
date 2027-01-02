@@ -397,6 +397,16 @@ know](mailto:philip@sparkanvil.com).
   don't push. See [Changing your schema](#schema).
 - A row that Firestore refuses, such as one above its limit of 1 MiB per document,
   keeps everything from being pushed until the row is changed or deleted.
+- How large a restore can be depends on the device's memory. All rows have to fit at
+  once, because they're written together or not at all, and each batch is read in one
+  query, like everything outside of batches for each table. On Android, the SDK needs
+  about three times the size of the answer, and many phones give an app 192 MB. On one
+  of those, 62 MB of rows worked and 124 MB crashed: see
+  [#22](https://github.com/fivecar/melon-fire/issues/22). A restore that's interrupted
+  starts over, and its reads are billed again.
+- WatermelonDB hands everything that a sync changes to SQLite as one JSON text, which
+  can't be longer than 268 million characters in Hermes. Above that, a sync fails with
+  `RangeError: String length exceeds limit`, on iOS, too.
 - The amount of storage needed in Firestore could exceed your database size,
   depending on your usage pattern. As described in the Architecture section
   above, MelonFire replicates records when you push more than 2,000 changes (or
