@@ -101,6 +101,18 @@ describe("a batch in pages", () => {
     expect(rows).toBeLessThanOrEqual(1);
   });
 
+  test("counts bytes, not characters", async () => {
+    const note = "語".repeat(LARGE_NOTE.length / 4);
+    const entries = rowsNamed(FIRST_PAGE, "", { note });
+    const profile = await newBackup({ entries });
+
+    const sizes = await pageSizes(() => restore(syncMelonFire, profile));
+
+    const rows = sizes[2] / (PAGE_BYTES / (3 * note.length));
+    expect(rows).toBeGreaterThan(0.95);
+    expect(rows).toBeLessThanOrEqual(1);
+  });
+
   test("goes by the average if rows differ in size", async () => {
     const entries = entryIds(FIRST_PAGE).map((id, i) =>
       entryRow(id, { note: i % 2 ? LARGE_NOTE + LARGE_NOTE : "small" }),

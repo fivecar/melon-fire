@@ -29,6 +29,7 @@ import {
   removeWatermelonInternals,
   ServerState,
   serverStateFrom,
+  stringBytes,
   TableDeletes,
 } from "./format";
 import { TableRows } from "./localState";
@@ -323,7 +324,7 @@ async function readPage(
 function nextPageSize(docs: QueryDocumentSnapshot[]): number {
   const step = Math.ceil(docs.length / SAMPLE_ROWS);
   const sample = docs.filter((_, index) => index % step === 0);
-  const bytes = JSON.stringify(sample.map(snap => snap.data())).length; // Roughly
+  const bytes = stringBytes(JSON.stringify(sample.map(snap => snap.data()))); // Roughly
 
   return Math.min(
     Math.ceil(PAGE_BYTES / (bytes / sample.length)),
@@ -335,7 +336,8 @@ function nextPageSize(docs: QueryDocumentSnapshot[]): number {
 /**
  * Reads what was pushed outside of batches. Not in pages: a query with a limit gets
  * very slow if rows in the SDK's cache were changed elsewhere, since the SDK fills
- * the page up again for each of them. The rows of a batch never change.
+ * the page up again for each of them. The rows of a batch never change; versions
+ * before 5 only delete some.
  */
 async function readRows(
   baseDoc: DocumentReference,
