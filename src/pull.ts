@@ -44,7 +44,7 @@ const READ_ONLY = { maxAttempts: 1 };
 const PAGE_BYTES = 32 * 1024 * 1024;
 const MAX_PAGE_ROWS = 10_000; // Small rows take far more memory than their size
 const FIRST_PAGE_ROWS = 16; // Their size isn't known yet, and one can have 1 MiB
-const MAX_PAGE_GROWTH = 100; // In case the next rows are much larger
+const MAX_PAGE_GROWTH = 10; // In case the next rows are much larger
 const SAMPLE_ROWS = 100;
 
 interface Change {
@@ -54,10 +54,12 @@ interface Change {
 
 interface Page {
   table: string;
-  rows: Query; // All of the table's rows that are being read
+  rows: Query; // All of the table's rows in the batch
   pageQuery: Query; // Those from this page on
-  size: number;
 }
+
+// How many rows of each table to ask for next, as far as we know their size
+type PageSizes = Map<string, number>;
 
 // The latest change of every row that was read. Ids are the rows' own, not
 // url-encoded.
@@ -225,13 +227,14 @@ async function readChanges(
   const latest: LatestChanges = new Map(
     tables.map(table => [table, new Map()]),
   );
+  const pageSizes: PageSizes = new Map();
   let start = fromRevision;
   let current = server;
 
   // At least once: `server` may be outdated, and only what the server confirms
   // proves that there's nothing newer. Apps delete rows because of that.
   do {
-    await readRevisions(baseDoc, start, current, latest);
+    await readRevisions(baseDoc, start, current, latest, pageSizes);
     start = current.nextRevision;
     current = await confirmServerState(baseDoc, start);
   } while (start < current.nextRevision);
@@ -247,6 +250,7 @@ async function readRevisions(
   fromRevision: number,
   { nextRevision, batchTokens }: ServerState,
   latest: LatestChanges,
+  pageSizes: PageSizes,
 ) {
   let start = fromRevision;
 
@@ -254,7 +258,7 @@ async function readRevisions(
     let end = start + 1; // Exclusive
 
     if (start in batchTokens) {
-      await readBatch(baseDoc, batchTokens[start], start, latest);
+      await readBatch(baseDoc, batchTokens[start], start, latest, pageSizes);
     } else {
       while (end < nextRevision && !(end in batchTokens)) {
         end++;
@@ -273,15 +277,23 @@ async function readBatch(
   token: string,
   revision: number,
   latest: LatestChanges,
+  pageSizes: PageSizes,
 ) {
   const batchDoc = doc(collection(baseDoc, BATCH_COLLECTION), token);
-  const firstPages = Array.from(latest.keys()).map(table => {
+  const tables = Array.from(latest.keys());
+
+  // The first pages are read together, so they share what one page may have
+  const firstPages = tables.map(table => {
     const rows = rowsOf(batchDoc, table, revision, revision + 1);
-    return { table, rows, pageQuery: rows, size: FIRST_PAGE_ROWS };
+    const knownSize = pageSizes.get(table);
+    const size = knownSize
+      ? Math.ceil(knownSize / tables.length)
+      : FIRST_PAGE_ROWS;
+    return readPage({ table, rows, pageQuery: rows }, size, latest, pageSizes);
   });
   const [batchSnap, nextPages] = await Promise.all([
     getDocFromServer(batchDoc),
-    Promise.all(firstPages.map(page => readPage(page, latest))),
+    Promise.all(firstPages),
   ]);
 
   // It's published together with its token, so this backup is damaged. Going on
@@ -294,27 +306,29 @@ async function readBatch(
   // One after the other, so that only one large page is in memory
   for (let page of nextPages) {
     while (page) {
-      page = await readPage(page, latest);
+      const size = pageSizes.get(page.table)!;
+      page = await readPage(page, size, latest, pageSizes);
     }
   }
 }
 
 /** Returns the page after this one, or undefined if it was the last. */
 async function readPage(
-  { table, rows, pageQuery, size }: Page,
+  { table, rows, pageQuery }: Page,
+  size: number,
   latest: LatestChanges,
+  pageSizes: PageSizes,
 ): Promise<Page | undefined> {
   const { docs } = await getDocsFromServer(query(pageQuery, limit(size)));
+
+  if (docs.length) {
+    pageSizes.set(table, nextPageSize(docs));
+  }
   // Made before keepRows(), which removes the revision that it goes by
   const nextPage =
     docs.length < size
       ? undefined
-      : {
-          table,
-          rows,
-          pageQuery: query(rows, startAfter(docs[docs.length - 1])),
-          size: nextPageSize(docs),
-        };
+      : { table, rows, pageQuery: query(rows, startAfter(docs[size - 1])) };
 
   keepRows(docs, table, latest);
   return nextPage;
@@ -336,8 +350,7 @@ function nextPageSize(docs: QueryDocumentSnapshot[]): number {
 /**
  * Reads what was pushed outside of batches. Not in pages: a query with a limit gets
  * very slow if rows in the SDK's cache were changed elsewhere, since the SDK fills
- * the page up again for each of them. The rows of a batch never change; versions
- * before 5 only delete some.
+ * the page up again for each of them. Since v5, the rows of a batch never change.
  */
 async function readRows(
   baseDoc: DocumentReference,

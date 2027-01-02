@@ -406,8 +406,10 @@ know](mailto:philip@sparkanvil.com).
 - A restore that's interrupted starts over, and its reads are billed again: rows are
   written together once all of them are there, or not at all. So they also have to fit
   into memory at once. Large batches are read in pages of roughly 32 MiB, but what was
-  pushed outside of batches comes in one query per table. On Android, the SDK needs
-  about three times the size of an answer, and many phones give an app 192 MB.
+  pushed outside of batches comes in one query per table, all at the same time. On
+  Android, the SDK needs about three times the size of the answers, and many phones give
+  an app 192 MB. There, a restore fails if more than about 60 MB were pushed outside of
+  batches.
 - WatermelonDB hands everything that a sync changes to SQLite as one JSON text, which
   can't be longer than 268 million characters in Hermes. A restore of more than that
   fails with `RangeError: String length exceeds limit`, on iOS, too.

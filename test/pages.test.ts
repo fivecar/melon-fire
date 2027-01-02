@@ -38,6 +38,7 @@ afterEach(() => {
 afterAll(closeClients);
 
 const FIRST_PAGE = 16;
+const TWO_PAGES = FIRST_PAGE + 10 * FIRST_PAGE;
 const PAGE_BYTES = 32 * 1024 * 1024;
 const LARGE_NOTE = "x".repeat(40_000);
 
@@ -76,8 +77,8 @@ describe("a batch in pages", () => {
     }
   });
 
-  test("grows a hundredfold at most, up to 10,000 rows", async () => {
-    const entries = rowsNamed(1700, "");
+  test("grows tenfold at most, up to 10,000 rows", async () => {
+    const entries = rowsNamed(1800, "");
     const profile = await newBackup({ entries });
 
     const sizes = await pageSizes(async () =>
@@ -86,44 +87,62 @@ describe("a batch in pages", () => {
       ),
     );
 
-    // The first page of each table, and the two after it
-    expect(sizes).toEqual([FIRST_PAGE, FIRST_PAGE, 1600, 10_000]);
+    // The first page of each table, and the three after it
+    expect(sizes).toEqual([FIRST_PAGE, FIRST_PAGE, 160, 1600, 10_000]);
   });
 
   test("asks for as many rows as make up 32 MiB", async () => {
-    const entries = rowsNamed(FIRST_PAGE, "", { note: LARGE_NOTE });
+    const entries = rowsNamed(TWO_PAGES, "", { note: LARGE_NOTE });
     const profile = await newBackup({ entries });
 
     const sizes = await pageSizes(() => restore(syncMelonFire, profile));
 
-    const rows = sizes[2] / (PAGE_BYTES / LARGE_NOTE.length);
+    const rows = sizes[3] / (PAGE_BYTES / LARGE_NOTE.length);
     expect(rows).toBeGreaterThan(0.95);
     expect(rows).toBeLessThanOrEqual(1);
   });
 
   test("counts bytes, not characters", async () => {
     const note = "語".repeat(LARGE_NOTE.length / 4);
-    const entries = rowsNamed(FIRST_PAGE, "", { note });
+    const entries = rowsNamed(TWO_PAGES, "", { note });
     const profile = await newBackup({ entries });
 
     const sizes = await pageSizes(() => restore(syncMelonFire, profile));
 
-    const rows = sizes[2] / (PAGE_BYTES / (3 * note.length));
+    const rows = sizes[3] / (PAGE_BYTES / (3 * note.length));
     expect(rows).toBeGreaterThan(0.95);
     expect(rows).toBeLessThanOrEqual(1);
   });
 
   test("goes by the average if rows differ in size", async () => {
-    const entries = entryIds(FIRST_PAGE).map((id, i) =>
+    const entries = entryIds(TWO_PAGES).map((id, i) =>
       entryRow(id, { note: i % 2 ? LARGE_NOTE + LARGE_NOTE : "small" }),
     );
     const profile = await newBackup({ entries });
 
     const sizes = await pageSizes(() => restore(syncMelonFire, profile));
 
-    const rows = sizes[2] / (PAGE_BYTES / LARGE_NOTE.length);
-    expect(rows).toBeGreaterThan(0.95);
-    expect(rows).toBeLessThanOrEqual(1);
+    const rows = sizes[3] / (PAGE_BYTES / LARGE_NOTE.length);
+    // A sample, so it isn't exact
+    expect(rows).toBeGreaterThan(0.8);
+    expect(rows).toBeLessThan(1.25);
+  });
+
+  test("remembers the size for the next batch", async () => {
+    const profile = newProfile();
+    const batches = [rowsNamed(300, "a"), rowsNamed(300, "b")];
+    await writeRevision(profile, 1, { entries: batches[0], staged: true });
+    await writeRevision(profile, 2, { entries: batches[1], staged: true });
+
+    const sizes = await pageSizes(async () =>
+      expect((await restore(syncMelonFire, profile)).entries).toEqual(
+        sorted(batches.flat()),
+      ),
+    );
+
+    // The last page of the first batch had 124 rows. Ten times as many are shared
+    // by two tables, of which one was empty, so nothing is known about it.
+    expect(sizes).toEqual([FIRST_PAGE, FIRST_PAGE, 160, 1600, FIRST_PAGE, 620]);
   });
 
   test("leaves what was pushed outside of a batch in one query", async () => {
