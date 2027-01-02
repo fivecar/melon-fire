@@ -285,10 +285,10 @@ async function readBatch(
   // The first pages are read together, so they share what one page may have
   const firstPages = tables.map(table => {
     const rows = rowsOf(batchDoc, table, revision, revision + 1);
-    const knownSize = pageSizes.get(table);
-    const size = knownSize
-      ? Math.ceil(knownSize / tables.length)
-      : FIRST_PAGE_ROWS;
+    const size = Math.max(
+      Math.ceil((pageSizes.get(table) ?? 0) / tables.length),
+      FIRST_PAGE_ROWS,
+    );
     return readPage({ table, rows, pageQuery: rows }, size, latest, pageSizes);
   });
   const [batchSnap, nextPages] = await Promise.all([

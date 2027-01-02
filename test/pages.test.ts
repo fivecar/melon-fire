@@ -131,8 +131,11 @@ describe("a batch in pages", () => {
   test("remembers the size for the next batch", async () => {
     const profile = newProfile();
     const batches = [rowsNamed(300, "a"), rowsNamed(300, "b")];
-    await writeRevision(profile, 1, { entries: batches[0], staged: true });
-    await writeRevision(profile, 2, { entries: batches[1], staged: true });
+    const lists = [{ id: listId(0), title: "The only one" }];
+    for (const revision of [1, 2]) {
+      const entries = batches[revision - 1];
+      await writeRevision(profile, revision, { lists, entries, staged: true });
+    }
 
     const sizes = await pageSizes(async () =>
       expect((await restore(syncMelonFire, profile)).entries).toEqual(
@@ -140,8 +143,8 @@ describe("a batch in pages", () => {
       ),
     );
 
-    // The last page of the first batch had 124 rows. Ten times as many are shared
-    // by two tables, of which one was empty, so nothing is known about it.
+    // The last page of the first batch had 124 rows, and both tables share ten
+    // times as many. The table with one row still gets a whole first page.
     expect(sizes).toEqual([FIRST_PAGE, FIRST_PAGE, 160, 1600, FIRST_PAGE, 620]);
   });
 
