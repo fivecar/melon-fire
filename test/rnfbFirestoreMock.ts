@@ -32,17 +32,22 @@ Object.defineProperty(webFirestore.DocumentSnapshot.prototype, "exists", {
 });
 
 // RNFB's data() returns the same object each time, the web SDK's a new one.
-const { data: readData } = webFirestore.DocumentSnapshot.prototype;
 const dataOf = new WeakMap<object, any>();
 
-Object.defineProperty(webFirestore.DocumentSnapshot.prototype, "data", {
-  value: function data(this: any) {
-    if (!dataOf.has(this)) {
-      dataOf.set(this, readData.call(this));
-    }
-    return dataOf.get(this);
+[webFirestore.DocumentSnapshot, webFirestore.QueryDocumentSnapshot].forEach(
+  ({ prototype }) => {
+    const readData = prototype.data;
+
+    Object.defineProperty(prototype, "data", {
+      value: function data(this: any) {
+        if (!dataOf.has(this)) {
+          dataOf.set(this, readData.call(this));
+        }
+        return dataOf.get(this);
+      },
+    });
   },
-});
+);
 
 /**
  * Opens another SDK instance on the same project: a second device, with its own
