@@ -31,6 +31,19 @@ Object.defineProperty(webFirestore.DocumentSnapshot.prototype, "exists", {
   },
 });
 
+// RNFB's data() returns the same object each time, the web SDK's a new one.
+const { data: readData } = webFirestore.DocumentSnapshot.prototype;
+const dataOf = new WeakMap<object, any>();
+
+Object.defineProperty(webFirestore.DocumentSnapshot.prototype, "data", {
+  value: function data(this: any) {
+    if (!dataOf.has(this)) {
+      dataOf.set(this, readData.call(this));
+    }
+    return dataOf.get(this);
+  },
+});
+
 /**
  * Opens another SDK instance on the same project: a second device, with its own
  * cache and its own connection to cut with disableNetwork(). References only
@@ -139,6 +152,17 @@ export const orderBy =
   (...args: any[]) =>
   (q: any) =>
     q.orderBy(...args);
+
+export const limit = (n: number) => (q: any) => q.limit(n);
+
+// RNFB takes the values to start after from what data() returned, always the same
+// object, so a field that the caller has removed from it is missing here, too.
+export const startAfter = (snap: any) => (q: any) => {
+  if (snap.data().melonFireRevision === undefined) {
+    throw Error("startAfter() got a document without the field of orderBy()");
+  }
+  return q.startAfter(snap);
+};
 
 export const getDoc = (ref: any) => withRnfbErrorCode(ref.get());
 

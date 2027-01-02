@@ -161,6 +161,23 @@ export async function setPosition(
   );
 }
 
+export async function moveEntries(
+  database: Database,
+  ids: string[],
+  list: string,
+) {
+  const entries = await Promise.all(
+    ids.map(id => database.get<Entry>(ENTRIES).find(id)),
+  );
+  await database.write(() =>
+    database.batch(
+      entries.map(entry =>
+        entry.prepareUpdate(() => entry._setRaw("list_id", list)),
+      ),
+    ),
+  );
+}
+
 /** Marks them as deleted: the next backup sends that. */
 export const deleteEntries = (database: Database, ids: string[]) =>
   deleteRows(database, ENTRIES, ids);
@@ -260,7 +277,10 @@ interface Revision {
   staged?: boolean;
 }
 
-/** Writes a revision's documents the way every published version does. */
+/**
+ * Writes a revision's documents the way every published version does. Returns
+ * the document that its rows are under.
+ */
 export async function writeRevision(
   profile: any,
   revision: number,
@@ -304,6 +324,29 @@ export async function writeRevision(
     write.set(profile, state, { merge: true });
   }
   await write.commit();
+  return root;
+}
+
+const WRITTEN_AT_ONCE = 100;
+
+/** Adds rows to a revision that has more than fit into one commit. */
+export async function writeRows(
+  root: any,
+  revision: number,
+  tables: { [table: string]: Array<{ id: string }> },
+) {
+  for (const [table, rows] of Object.entries(tables)) {
+    for (let i = 0; i < rows.length; i += WRITTEN_AT_ONCE) {
+      const write = root.firestore.batch();
+      rows.slice(i, i + WRITTEN_AT_ONCE).forEach(row =>
+        write.set(root.collection(table).doc(encodeURIComponent(row.id)), {
+          ...row,
+          melonFireRevision: revision,
+        }),
+      );
+      await write.commit();
+    }
+  }
 }
 
 /** Every document of a backup by path, except those in unpublished batches. */

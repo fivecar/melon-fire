@@ -7,9 +7,13 @@ import {
   DocumentReference,
   getDocFromServer,
   getDocsFromServer,
+  limit,
   orderBy,
   query,
+  Query,
+  QueryDocumentSnapshot,
   runTransaction,
+  startAfter,
   where,
 } from "@react-native-firebase/firestore";
 import { BackupDamagedError, ServerBehindError } from "./errors";
@@ -18,6 +22,7 @@ import {
   ChangeRecordWithWatermelonInternals,
   DELETE_COLLECTION,
   DeleteRecord,
+  documentBytes,
   MelonBatchDoc,
   MelonSchema,
   MIN_REVISION,
@@ -32,9 +37,27 @@ import { TableRows } from "./localState";
 // Giving up a transaction looks to the SDK like a reason to run it again
 const READ_ONLY = { maxAttempts: 1 };
 
+// Rows are read in pages, because the SDK holds a query's whole answer in memory,
+// on Android at about three times its size, and apps get as little as 192 MB there.
+// Much smaller pages would be slow: before each one, the SDK searches all rows of
+// the collection that are already in its cache.
+const PAGE_BYTES = 16 * 1024 * 1024;
+const MAX_PAGE_ROWS = 10_000;
+// We don't know yet how large the rows are, and one can have 1 MiB
+const FIRST_PAGE_ROWS = 100;
+const MAX_PAGE_GROWTH = 10; // In case the next rows are much larger
+const SAMPLE_ROWS = 100;
+
 interface Change {
   revision: number;
   row?: DirtyRaw; // Missing if it's a deletion
+}
+
+interface Page {
+  table: string;
+  rows: Query; // All of the table's rows that are being read
+  pageQuery: Query; // Those from this page on
+  size: number;
 }
 
 // The latest change of every row that was read. Ids are the rows' own, not
@@ -273,28 +296,72 @@ async function readRows(
   endRevision: number, // exclusive!
   latest: LatestChanges,
 ) {
-  await Promise.all(
-    Array.from(latest.keys()).map(async table => {
-      const snaps = await getDocsFromServer(
-        query(
-          collection(root, table),
-          where("melonFireRevision", ">=", startRevision),
-          where("melonFireRevision", "<", endRevision),
-          orderBy("melonFireRevision"),
-        ),
-      );
+  const firstPages = Array.from(latest.keys()).map(table => {
+    const rows = query(
+      collection(root, table),
+      where("melonFireRevision", ">=", startRevision),
+      where("melonFireRevision", "<", endRevision),
+      orderBy("melonFireRevision"),
+    );
+    return { table, rows, pageQuery: rows, size: FIRST_PAGE_ROWS };
+  });
 
-      snaps.docs.forEach(snap => {
-        // We shouldn't have uploaded those internals... but now we have to
-        // accept that our type, coming out of the cloud, will always have the
-        // possibility of having internals.
-        const stored = snap.data() as ChangeRecordWithWatermelonInternals;
-        const revision = stored.melonFireRevision;
-        const row = removeMelonFields(removeWatermelonInternals(stored));
+  // All tables at once, since that's usually everything there is. What's left is
+  // read one table after the other, so that only one large page is in memory.
+  const nextPages = await Promise.all(
+    firstPages.map(page => readPage(page, latest)),
+  );
 
-        keepLatest(latest, table, row.id, { revision, row });
-      });
-    }),
+  for (let page of nextPages) {
+    while (page) {
+      page = await readPage(page, latest);
+    }
+  }
+}
+
+/** Returns the page after this one, or undefined if it was the last. */
+async function readPage(
+  { table, rows, pageQuery, size }: Page,
+  latest: LatestChanges,
+): Promise<Page | undefined> {
+  const { docs } = await getDocsFromServer(query(pageQuery, limit(size)));
+  // Made before we take the rows, which removes the revision that it goes by
+  const nextPage =
+    docs.length < size
+      ? undefined
+      : {
+          table,
+          rows,
+          pageQuery: query(rows, startAfter(docs[docs.length - 1])),
+          size: nextPageSize(docs),
+        };
+
+  docs.forEach(snap => {
+    // We shouldn't have uploaded those internals... but now we have to
+    // accept that our type, coming out of the cloud, will always have the
+    // possibility of having internals.
+    const stored = snap.data() as ChangeRecordWithWatermelonInternals;
+    const revision = stored.melonFireRevision;
+    const row = removeMelonFields(removeWatermelonInternals(stored));
+
+    keepLatest(latest, table, row.id, { revision, row });
+  });
+  return nextPage;
+}
+
+/** How many rows make up PAGE_BYTES, going by a sample of the page before. */
+function nextPageSize(docs: QueryDocumentSnapshot[]): number {
+  const step = Math.ceil(docs.length / SAMPLE_ROWS);
+  const sample = docs.filter((_, index) => index % step === 0);
+  const bytes = sample.reduce(
+    (sum, snap) => sum + documentBytes(snap.ref.path, snap.data()),
+    0,
+  );
+
+  return Math.min(
+    Math.ceil(PAGE_BYTES / (bytes / sample.length)),
+    docs.length * MAX_PAGE_GROWTH,
+    MAX_PAGE_ROWS,
   );
 }
 
