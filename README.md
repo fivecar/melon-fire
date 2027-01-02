@@ -409,7 +409,8 @@ know](mailto:philip@sparkanvil.com).
   pushed outside of batches comes in one query per table, all at the same time. On
   Android, the SDK needs about three times the size of the answers, and many phones give
   an app 192 MB. There, a restore fails if more than about 60 MB were pushed outside of
-  batches.
+  batches, or if it's interrupted after about as much of one batch: see
+  [#24](https://github.com/fivecar/melon-fire/issues/24).
 - WatermelonDB hands everything that a sync changes to SQLite as one JSON text, which
   can't be longer than 268 million characters in Hermes. A restore of more than that
   fails with `RangeError: String length exceeds limit`, on iOS, too.
